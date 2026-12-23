@@ -341,7 +341,7 @@ def scan_endpoint(
         "matches": len(results),
         "results": results,
     }
-    @app.get("/", response_class=HTMLResponse)
+@app.get("/", response_class=HTMLResponse)
 def dashboard():
     return """<!DOCTYPE html>
 <html lang="en">
