@@ -6,6 +6,7 @@ import pandas as pd
 import yfinance as yf
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 
 app = FastAPI(title="ApexScan Quant Live Backend", version="1.0.0")
 
@@ -340,3 +341,89 @@ def scan_endpoint(
         "matches": len(results),
         "results": results,
     }
+    @app.get("/", response_class=HTMLResponse)
+def dashboard():
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ApexScan Quant Live</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { background: #0b0f19; color: #e2e8f0; padding: 14px; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+    h1 { font-size: 18px; font-weight: 700; color: #38bdf8; }
+    button { background: #2563eb; color: #fff; border: none; padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600; }
+    .regime { background: #131b2e; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
+    .badge { padding: 4px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; }
+    .long { background: rgba(34,197,94,0.18); color: #4ade80; }
+    .short { background: rgba(239,68,68,0.18); color: #f87171; }
+    .neutral { background: rgba(234,179,8,0.18); color: #facc15; }
+    .card { background: #131b2e; border: 1px solid #1e293b; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+    .card-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .ticker { font-size: 16px; font-weight: 700; }
+    .ltp { font-size: 14px; color: #94a3b8; margin-left: 6px; }
+    .signals { font-size: 12px; color: #38bdf8; margin-bottom: 10px; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; font-size: 12px; }
+    .box { background: #0b0f19; padding: 8px; border-radius: 8px; text-align: center; }
+    .label { color: #64748b; font-size: 10px; margin-bottom: 2px; }
+    .val { font-weight: 700; font-size: 13px; }
+    .meta { margin-top: 8px; font-size: 11px; color: #94a3b8; display: flex; justify-content: space-between; }
+    .loading { text-align: center; padding: 40px 10px; color: #94a3b8; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>⚡ ApexScan Live</h1>
+    <button onclick="loadScan()">Refresh</button>
+  </div>
+  <div id="regime" class="regime">Loading Nifty 50 regime...</div>
+  <div id="list" class="loading">Scanning live NSE stocks... (takes ~15–25s)</div>
+
+  <script>
+    async function loadScan() {
+      const list = document.getElementById('list');
+      list.innerHTML = '<div class="loading">Scanning live NSE stocks...</div>';
+      try {
+        const res = await fetch('/api/scan?interval=1d&capital=500000&risk_pct=1.0&min_score=50&strict_regime=true');
+        const data = await res.json();
+        const r = data.regime;
+        const rClass = r.trend === 'UPTREND' ? 'long' : r.trend === 'DOWNTREND' ? 'short' : 'neutral';
+        document.getElementById('regime').innerHTML = `
+          <div><strong>NIFTY 50:</strong> ₹${r.nifty_ltp} <span class="badge ${rClass}">${r.trend}</span></div>
+          <div style="font-size:11px;color:#94a3b8;">${data.matches}/${data.total_scanned} matches</div>
+        `;
+        if (!data.results.length) {
+          list.innerHTML = '<div class="loading">No setups matched current filters.</div>';
+          return;
+        }
+        list.innerHTML = data.results.map(s => `
+          <div class="card">
+            <div class="card-top">
+              <div><span class="ticker">${s.ticker}</span><span class="ltp">₹${s.ltp}</span></div>
+              <span class="badge ${s.direction === 'LONG' ? 'long' : 'short'}">${s.direction} • ${s.score}/100</span>
+            </div>
+            <div class="signals">${s.signals.join(' · ')}</div>
+            <div class="grid">
+              <div class="box"><div class="label">ENTRY</div><div class="val">₹${s.entry}</div></div>
+              <div class="box"><div class="label">STOP LOSS</div><div class="val" style="color:#f87171;">₹${s.sl}</div></div>
+              <div class="box"><div class="label">R:R</div><div class="val" style="color:#38bdf8;">${s.rr}</div></div>
+              <div class="box"><div class="label">TARGET 1</div><div class="val" style="color:#4ade80;">₹${s.t1}</div></div>
+              <div class="box"><div class="label">TARGET 2</div><div class="val" style="color:#4ade80;">₹${s.t2}</div></div>
+              <div class="box"><div class="label">QTY (1% Risk)</div><div class="val">${s.qty}</div></div>
+            </div>
+            <div class="meta">
+              <span>RVOL: ${s.rvol}x | RSI: ${s.rsi}</span>
+              <span>${s.alignment}</span>
+            </div>
+          </div>
+        `).join('');
+      } catch (e) {
+        list.innerHTML = '<div class="loading" style="color:#f87171;">Error loading live scan. Pull to refresh.</div>';
+      }
+    }
+    loadScan();
+  </script>
+</body>
+</html>"""
