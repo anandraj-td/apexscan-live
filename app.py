@@ -1,9 +1,10 @@
-import os
 import io
+import os
 import threading
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -13,7 +14,7 @@ from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
-app = FastAPI(title="Arovik AR Terminal", version="3.1.0")
+app = FastAPI(title="Arovik AR Terminal", version="3.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,7 +24,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Fallback universe if NSE CSV is temporarily unreachable
+IST = ZoneInfo("Asia/Kolkata")
+
+# Fallback universe if local EQUITY_L.csv and live NSE URL are both unavailable
 DEFAULT_UNIVERSE = [
     "ANGELONE.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS",
     "ICICIBANK.NS", "KOTAKBANK.NS", "AXISBANK.NS", "SBIN.NS", "TATAPOWER.NS",
@@ -45,6 +48,10 @@ SCAN_LOCK = threading.Lock()
 
 # None = scan ALL active NSE EQ stocks from EQUITY_L.csv
 DEFAULT_SCAN_LIMIT: Optional[int] = None
+
+
+def now_ist_str() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
 
 
 def get_all_nse_symbols(limit: Optional[int] = DEFAULT_SCAN_LIMIT) -> List[str]:
@@ -312,24 +319,57 @@ def run_full_scan_job(
     min_score: int = 65,
     strict_regime: bool = True,
 ):
+    # Full lookbacks preserved for longer-term chart structure
     period_map = {"1d": "2y", "1wk": "5y", "1mo": "max"}
     period = period_map.get(interval, "2y")
 
-    universe = get_all_nse_symbols(limit=DEFAULT_SCAN_LIMIT)
-    chunk_size = 40
-    total_chunks = max(1, (len(universe) + chunk_size - 1) // chunk_size)
+    raw_universe = get_all_nse_symbols(limit=DEFAULT_SCAN_LIMIT)
+    regime = get_nifty_regime_and_rs(interval=interval, period=period)
 
+    # --- FAST PRE-FILTER (5d Daily check drops penny/illiquid stocks upfront) ---
     with SCAN_LOCK:
         SCAN_STATUS[interval] = {
             "running": True,
-            "progress": f"Starting {len(universe)} NSE stocks...",
+            "progress": f"Pre-filtering liquidity on {len(raw_universe)} stocks...",
             "done": 0,
-            "total": len(universe),
+            "total": len(raw_universe),
         }
 
-    regime = get_nifty_regime_and_rs(interval=interval, period=period)
-    results = []
+    liquid_universe: List[str] = []
+    pre_chunk = 200
+    for i in range(0, len(raw_universe), pre_chunk):
+        sub = raw_universe[i : i + pre_chunk]
+        try:
+            quick = yf.download(
+                tickers=sub,
+                period="5d",
+                interval="1d",
+                auto_adjust=True,
+                group_by="ticker",
+                threads=True,
+                progress=False,
+            )
+            if quick is not None and not quick.empty:
+                for sym in sub:
+                    try:
+                        df_q = quick[sym].dropna() if isinstance(quick.columns, pd.MultiIndex) else quick.dropna()
+                        if df_q.empty:
+                            continue
+                        last_c = float(df_q["Close"].iloc[-1])
+                        avg_v = float(df_q["Volume"].mean())
+                        # Looser 5 Cr floor here so borderline liquid names aren't missed
+                        if last_c >= 100 and (last_c * avg_v) / 1e7 >= 5.0:
+                            liquid_universe.append(sym)
+                    except Exception:
+                        continue
+        except Exception:
+            liquid_universe.extend(sub)
 
+    universe = liquid_universe if liquid_universe else raw_universe
+    chunk_size = 100
+    total_chunks = max(1, (len(universe) + chunk_size - 1) // chunk_size)
+
+    results = []
     try:
         for idx, i in enumerate(range(0, len(universe), chunk_size), start=1):
             chunk = universe[i : i + chunk_size]
@@ -371,25 +411,26 @@ def run_full_scan_job(
             except Exception:
                 continue
 
+            done_count = min(i + len(chunk), len(universe))
+            results.sort(key=lambda x: x["score"], reverse=True)
+            SCAN_CACHE[interval] = {
+                "timestamp": time.time(),
+                "data": {
+                    "timestamp": now_ist_str(),
+                    "interval": interval,
+                    "cached": False,
+                    "regime": regime,
+                    "total_scanned": done_count,
+                    "matches": len(results),
+                    "results": list(results),
+                },
+            }
+
             with SCAN_LOCK:
-                done_count = min(i + len(chunk), len(universe))
                 SCAN_STATUS[interval]["done"] = done_count
-                SCAN_STATUS[interval]["progress"] = f"Batch {idx}/{total_chunks} ({done_count}/{len(universe)})"
+                SCAN_STATUS[interval]["progress"] = f"Batch {idx}/{total_chunks} ({done_count}/{len(universe)} liquid)"
 
-            # Pause between batches to reduce Yahoo Finance rate-limiting
-            time.sleep(1.0)
-
-        results.sort(key=lambda x: x["score"], reverse=True)
-        payload = {
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S IST"),
-            "interval": interval,
-            "cached": False,
-            "regime": regime,
-            "total_scanned": len(universe),
-            "matches": len(results),
-            "results": results,
-        }
-        SCAN_CACHE[interval] = {"timestamp": time.time(), "data": payload}
+            time.sleep(0.25)
     finally:
         with SCAN_LOCK:
             SCAN_STATUS[interval]["running"] = False
@@ -466,9 +507,9 @@ def scan_endpoint(
         payload["progress"] = status["progress"]
         return payload
 
-    # First boot before any scan finishes: return immediately with live progress
+    # First boot before any batch finishes: return immediately with live progress
     return {
-        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S IST"),
+        "timestamp": now_ist_str(),
         "interval": interval,
         "cached": False,
         "scanning": status["running"],
@@ -553,7 +594,7 @@ def dashboard():
             <span>Scanning: ${data.progress}</span>
             <span>Auto-refreshing...</span>
           `;
-          pollTimer = setTimeout(() => loadScan(false), 8000);
+          pollTimer = setTimeout(() => loadScan(false), 6000);
         } else {
           document.getElementById('status').innerHTML = `
             <span>Updated: ${data.timestamp} (${data.interval})</span>
