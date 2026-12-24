@@ -1,3 +1,4 @@
+import os
 import io
 import threading
 import time
@@ -47,7 +48,21 @@ DEFAULT_SCAN_LIMIT: Optional[int] = None
 
 
 def get_all_nse_symbols(limit: Optional[int] = DEFAULT_SCAN_LIMIT) -> List[str]:
-    """Dynamically fetches active NSE EQ symbols from NSE's official EQUITY_L.csv."""
+    """Reads all active NSE EQ symbols from local EQUITY_L.csv in GitHub first."""
+    local_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "EQUITY_L.csv")
+    if os.path.exists(local_path):
+        try:
+            df = pd.read_csv(local_path)
+            df.columns = [c.strip() for c in df.columns]
+            if "SERIES" in df.columns:
+                df = df[df["SERIES"].astype(str).str.strip() == "EQ"]
+            syms = [f"{str(s).strip()}.NS" for s in df["SYMBOL"].dropna().tolist() if str(s).strip()]
+            if syms:
+                return syms[:limit] if limit else syms
+        except Exception:
+            pass
+
+    # Fallback: try live NSE URL if local file isn't present
     url = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
