@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arovik AR Terminal</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { background: #0b0f19; color: #e2e8f0; padding: 14px; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; }
+    h1 { font-size: 16px; font-weight: 700; color: #38bdf8; white-space: nowrap; }
+    .controls { display: flex; gap: 6px; align-items: center; }
+    select { background: #131b2e; color: #e2e8f0; border: 1px solid #334155; padding: 7px 8px; border-radius: 8px; font-size: 12px; font-weight: 600; }
+    button { background: #2563eb; color: #fff; border: none; padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; }
+    .regime { background: #131b2e; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; gap: 6px; }
+    .funnel { font-size: 11px; color: #64748b; margin-bottom: 6px; display: flex; justify-content: space-between; }
+    .status { font-size: 11px; color: #94a3b8; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; }
+    .clock { color: #38bdf8; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .badge { padding: 4px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; }
+    .long { background: rgba(34,197,94,0.18); color: #4ade80; }
+    .short { background: rgba(239,68,68,0.18); color: #f87171; }
+    .neutral { background: rgba(234,179,8,0.18); color: #facc15; }
+    .card { background: #131b2e; border: 1px solid #1e293b; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+    .card-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; }
+    .ticker-wrap { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px; }
+    .ticker { font-size: 16px; font-weight: 700; }
+    .ltp { font-size: 14px; color: #e2e8f0; font-variant-numeric: tabular-nums; transition: color 0.3s ease; }
+    .chg { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .tick-up { color: #4ade80 !important; }
+    .tick-down { color: #f87171 !important; }
+    .signals { font-size: 12px; color: #38bdf8; margin-bottom: 10px; line-height: 1.4; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; font-size: 12px; }
+    .box { background: #0b0f19; padding: 8px; border-radius: 8px; text-align: center; }
+    .box-wide { grid-column: span 2; }
+    .label { color: #64748b; font-size: 10px; margin-bottom: 2px; }
+    .val { font-weight: 700; font-size: 13px; }
+    .meta { margin-top: 8px; font-size: 11px; color: #94a3b8; display: flex; justify-content: space-between; }
+    .loading { text-align: center; padding: 40px 10px; color: #94a3b8; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>⚡ Arovik AR Terminal</h1>
+    <div class="controls">
+      <select id="tf" onchange="loadScan(false)">
+        <option value="1d" selected>Daily (1d)</option>
+        <option value="1wk">Weekly (1wk)</option>
+        <option value="1mo">Monthly (1mo)</option>
+      </select>
+      <button onclick="loadScan(true)">Rescan</button>
+    </div>
+  </div>
+  <div id="regime" class="regime">Loading Nifty 50 regime...</div>
+  <div id="funnel" class="funnel"></div>
+  <div id="status" class="status">
+    <span id="scan-msg">Initializing...</span>
+    <span id="live-clock" class="clock">--:--:-- IST</span>
+  </div>
+  <div id="list" class="loading">Starting background scan across NSE...</div>
+
+  <script>
+    let pollTimer = null, activeTickers = [], lastPrices = {}, quoteInFlight = false;
+
+    function startLiveClock() {
+      const el = document.getElementById('live-clock');
+      const update = () => {
+        el.textContent = new Date().toLocaleTimeString('en-IN', {
+          timeZone: 'Asia/Kolkata', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit'
+        }) + ' IST';
+      };
+      update();
+      setInterval(update, 1000);
+    }
+
+    function applyPriceUpdate(el, key, newVal) {
+      if (!el || newVal === undefined || newVal === null) return;
+      const oldVal = lastPrices[key];
+      el.textContent = `₹${newVal}`;
+      if (oldVal !== undefined && newVal !== oldVal) {
+        const cls = newVal > oldVal ? 'tick-up' : 'tick-down';
+        el.classList.remove('tick-up', 'tick-down');
+        void el.offsetWidth;
+        el.classList.add(cls);
+        setTimeout(() => el.classList.remove(cls), 700);
+      }
+      lastPrices[key] = newVal;
+    }
+
+    function applyChange(el, chg, pct) {
+      if (!el || chg === undefined || chg === null) return;
+      const sign = chg >= 0 ? '+' : '';
+      el.textContent = `${sign}${chg} (${sign}${pct}%)`;
+      el.style.color = chg > 0 ? '#4ade80' : chg < 0 ? '#f87171' : '#94a3b8';
+    }
+
+    async function refreshLivePrices() {
+      if (quoteInFlight || !activeTickers.length) return;
+      quoteInFlight = true;
+      try {
+        const res = await fetch(`/api/quotes?symbols=${activeTickers.join(',')}`);
+        const data = await res.json();
+        const q = data.quotes || {};
+        if (q.NIFTY50) {
+          applyPriceUpdate(document.getElementById('nifty-ltp'), 'NIFTY50', q.NIFTY50.ltp);
+          applyChange(document.getElementById('nifty-chg'), q.NIFTY50.chg, q.NIFTY50.pct);
+        }
+        activeTickers.forEach(sym => {
+          if (q[sym]) {
+            applyPriceUpdate(document.getElementById(`ltp-${sym}`), sym, q[sym].ltp);
+            applyChange(document.getElementById(`chg-${sym}`), q[sym].chg, q[sym].pct);
+          }
+        });
+        if (data.nifty_trend) {
+          const bEl = document.getElementById('nifty-badge');
+          if (bEl) {
+            bEl.textContent = data.nifty_trend;
+            bEl.className = 'badge ' + (data.nifty_trend === 'BULLISH' ? 'long' : data.nifty_trend === 'BEARISH' ? 'short' : 'neutral');
+          }
+        }
+      } catch (e) {} finally { quoteInFlight = false; }
+    }
+
+    async function loadScan(force = false) {
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      const tf = document.getElementById('tf').value;
+      const list = document.getElementById('list');
+      try {
+        const res = await fetch(`/api/scan?interval=${tf}&min_score=55&strict_regime=true&force=${force}`);
+        const data = await res.json();
+        const r = data.regime, f = data.funnel || { liquid: 0, stage2: 0, trigger: 0 };
+        const rClass = r.trend === 'UPTREND' ? 'long' : r.trend === 'DOWNTREND' ? 'short' : 'neutral';
+        if (r.nifty_ltp) lastPrices['NIFTY50'] = r.nifty_ltp;
+
+        document.getElementById('regime').innerHTML = `
+          <div style="display:flex;align-items:baseline;flex-wrap:wrap;gap:4px;">
+            <strong>NIFTY 50:</strong>
+            <span id="nifty-ltp" class="ltp">${r.nifty_ltp ? '₹' + r.nifty_ltp : '...'}</span>
+            <span id="nifty-chg" class="chg"></span>
+            <span id="nifty-badge" class="badge ${rClass}">${r.trend}</span>
+          </div>
+          <div style="font-size:11px;color:#94a3b8;white-space:nowrap;">${data.matches}/${data.total_scanned}</div>`;
+        document.getElementById('funnel').innerHTML = `<span>Funnel: Liquid ${f.liquid} → Stage 2: ${f.stage2} → Trigger: ${f.trigger}</span><span>Score ≥ 55</span>`;
+
+        const scanMsg = document.getElementById('scan-msg');
+        if (data.scanning) {
+          scanMsg.textContent = `Scanning: ${data.progress}`;
+          pollTimer = setTimeout(() => loadScan(false), 5000);
+        } else {
+          scanMsg.textContent = `Scan: ${data.timestamp} (${data.interval}) • ${data.cached ? 'Cached (15m)' : 'Fresh'}`;
+        }
+
+        if (!data.results.length) {
+          activeTickers = [];
+          list.innerHTML = data.scanning
+            ? `<div class="loading">Scanning NSE stocks in background...<br/>${data.progress}</div>`
+            : '<div class="loading">No setups passed all Option A safety gates.</div>';
+          return;
+        }
+
+        activeTickers = data.results.map(s => s.ticker);
+        data.results.forEach(s => { lastPrices[s.ticker] = s.ltp; });
+        list.innerHTML = data.results.map(s => `
+          <div class="card">
+            <div class="card-top">
+              <div class="ticker-wrap">
+                <span class="ticker">${s.ticker}</span>
+                <span id="ltp-${s.ticker}" class="ltp">₹${s.ltp}</span>
+                <span id="chg-${s.ticker}" class="chg"></span>
+              </div>
+              <span class="badge long">LONG • ${s.score}/100</span>
+            </div>
+            <div class="signals">${s.signals.join(' · ')}</div>
+            <div class="grid">
+              <div class="box"><div class="label">ENTRY</div><div class="val">₹${s.entry}</div></div>
+              <div class="box"><div class="label">STOP LOSS</div><div class="val" style="color:#f87171;">₹${s.sl}</div></div>
+              <div class="box"><div class="label">TARGET 1 • ${s.t1_source || '1:2 R:R'}</div><div class="val" style="color:#4ade80;">₹${s.t1}</div></div>
+              <div class="box"><div class="label">RS vs NIFTY</div><div class="val" style="color:${s.rs_diff >= 0 ? '#4ade80' : '#f87171'};">${s.rs_diff >= 0 ? '+' : ''}${s.rs_diff}%</div></div>
+              <div class="box box-wide"><div class="label">RUNNER (50%) • EXIT BELOW</div><div class="val" style="color:#38bdf8;font-size:13px;">₹${s.ema20}</div></div>
+            </div>
+            <div class="meta"><span>RVOL: ${s.rvol}x | RSI: ${s.rsi}</span><span>${s.alignment}</span></div>
+          </div>`).join('');
+        refreshLivePrices();
+      } catch (e) {
+        list.innerHTML = '<div class="loading" style="color:#f87171;">Error loading live scan. Tap Rescan to retry.</div>';
+      }
+    }
+
+    startLiveClock();
+    setInterval(refreshLivePrices, 1000);
+    loadScan(false);
+  </script>
+</body>
+</html>
