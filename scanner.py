@@ -217,3 +217,93 @@ def fetch_live_quotes(symbols: List[str]) -> Dict[str, Any]:
     except Exception:
         pass
     return {"timestamp": now_ist_str(), "quotes": quotes, "nifty_trend": nifty_trend}
+def resolve_symbol(raw_symbol: str, market: str = "IN") -> tuple[str, str, str, str]:
+    """Returns (yf_symbol, display_symbol, currency, benchmark_ticker)."""
+    sym = raw_symbol.strip().upper()
+    if market == "COMMODITY" or sym in config.COMMODITY_MAP:
+        yf_sym = config.COMMODITY_MAP.get(sym, sym)
+        return yf_sym, sym, "$", "^GSPC"
+    if market == "US":
+        return sym, sym, "$", "^GSPC"
+    # Default: Indian NSE stock
+    if not sym.endswith((".NS", ".BO")) and not sym.startswith("^"):
+        return f"{sym}.NS", sym, "₹", "^NSEI"
+    return sym, sym.replace(".NS", "").replace(".BO", ""), "₹", "^NSEI"
+
+
+def analyze_single_ticker(raw_symbol: str, market: str = "IN", interval: str = "1d") -> Dict[str, Any]:
+    """Runs full technical + Option A breakdown on any single Indian, US, or Commodity ticker."""
+    import numpy as np
+    from indicators import compute_indicators, evaluate_signals, find_chart_target
+
+    yf_sym, disp_sym, currency, bench_sym = resolve_symbol(raw_symbol, market)
+    period = config.PERIOD_MAP.get(interval, "2y")
+
+    df = yf.download(yf_sym, period=period, interval=interval, auto_adjust=True, multi_level_index=False, progress=False)
+    if df is None or df.empty or len(df) < 30:
+        return {"error": f"No data found for '{raw_symbol}' ({market}). Check ticker spelling."}
+    df = df.dropna().copy()
+
+    close = df["Close"]
+    ltp = float(close.iloc[-1])
+
+    # Benchmark return for Relative Strength
+    bench_df = yf.download(bench_sym, period=period, interval=interval, auto_adjust=True, multi_level_index=False, progress=False)
+    rs_lb = config.RS_LOOKBACK_MAP.get(interval, 60)
+    bench_ret_pct = 0.0
+    if bench_df is not None and not bench_df.empty and len(bench_df) > rs_lb:
+        bc = bench_df["Close"].dropna()
+        bench_ret_pct = float(((bc.iloc[-1] / bc.iloc[-1 - rs_lb]) - 1.0) * 100)
+
+    stock_ret_pct = float(((ltp / float(close.iloc[-1 - rs_lb])) - 1.0) * 100) if len(df) > rs_lb else 0.0
+    rs_diff = round(stock_ret_pct - bench_ret_pct, 2)
+
+    # Trend status
+    ema50_s = close.ewm(span=50, adjust=False).mean()
+    ema200_s = close.ewm(span=200, adjust=False).mean()
+    ema50 = float(ema50_s.iloc[-1])
+    ema200 = float(ema200_s.iloc[-1])
+    slope_lb = config.EMA50_SLOPE_LOOKBACK_MAP.get(interval, 20)
+    ema50_rising = len(df) > slope_lb and ema50 > float(ema50_s.iloc[-1 - slope_lb])
+    is_stage2 = (ltp > ema50) and (ema50 > ema200) and ema50_rising
+
+    ind = compute_indicators(df)
+    score, tags = evaluate_signals(df, ltp, ema50, ind, rs_diff)
+
+    last = df.iloc[-1]
+    entry = round(float(last["High"]) * 1.001, 2)
+    sl = round(min(float(last["Low"]), entry - 1.5 * ind["atr14"]), 2)
+    t1, t1_source = find_chart_target(df, entry, sl, ind["prev_high20"], ind["prev_low20"])
+
+    # Previous close change
+    prev_c = float(close.iloc[-2]) if len(close) >= 2 else ltp
+    chg = round(ltp - prev_c, 2)
+    pct = round((chg / prev_c) * 100, 2) if prev_c else 0.0
+
+    trend_label = "STAGE 2 UPTREND" if is_stage2 else ("BELOW 50/200 EMA" if ltp < ema50 and ltp < ema200 else "CONSOLIDATING / MIXED")
+
+    return {
+        "ticker": disp_sym,
+        "yf_symbol": yf_sym,
+        "market": market,
+        "currency": currency,
+        "interval": interval,
+        "ltp": round(ltp, 2),
+        "chg": chg,
+        "pct": pct,
+        "trend": trend_label,
+        "is_stage2": is_stage2,
+        "signals": tags if tags else ["No active trigger right now (Watchlist / Hold)"],
+        "score": score,
+        "rvol": round(ind["effective_rvol"], 2),
+        "rsi": round(ind["rsi"], 1),
+        "rs_diff": rs_diff,
+        "bench_label": "NIFTY" if bench_sym == "^NSEI" else "S&P 500",
+        "entry": entry,
+        "sl": sl,
+        "t1": t1,
+        "t1_source": t1_source,
+        "ema20": round(ind["ema20"], 2),
+        "ema50": round(ema50, 2),
+        "ema200": round(ema200, 2),
+    }

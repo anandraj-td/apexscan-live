@@ -43,3 +43,12 @@ DEFAULT_UNIVERSE = [
     "HCLTECH.NS", "FEDERALBNK.NS", "BEL.NS", "LT.NS", "SUNPHARMA.NS",
     "DRREDDY.NS", "MARUTI.NS", "M&M.NS", "BAJFINANCE.NS", "BHARTIARTL.NS",
 ]
+# --- Individual Ticker Lookup Shortcuts ---
+COMMODITY_MAP = {
+    "GOLD": "GC=F",
+    "SILVER": "SI=F",
+    "CRUDE": "CL=F",
+    "OIL": "CL=F",
+    "NATGAS": "NG=F",
+    "COPPER": "HG=F",
+}

@@ -147,6 +147,13 @@ def scan_endpoint(
         "results": [],
     }
 
+@app.get("/api/check")
+def check_ticker_endpoint(
+    symbol: str = Query(..., description="Ticker e.g. RELIANCE, NVDA, GOLD"),
+    market: str = Query("IN", description="IN, US, or COMMODITY"),
+    interval: str = Query("1d", description="1d, 1wk, or 1mo"),
+):
+    return scanner.analyze_single_ticker(symbol, market=market.upper(), interval=interval)
 
 @app.get("/")
 def dashboard():
