@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 import config
 import scanner
 
-app = FastAPI(title="Arovik AR Terminal", version="4.1.0")
+app = FastAPI(title="Arovik AR Terminal", version="4.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -64,7 +64,7 @@ def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, 
                 for k in funnel:
                     funnel[k] += b_fun[k]
 
-                results.sort(key=lambda x: x["score"], reverse=True)
+                results.sort(key=lambda x: (1 if x.get("is_multibagger") else 0, x["score"]), reverse=True)
                 SCAN_CACHE[interval] = {
                     "timestamp": time.time(),
                     "data": {
@@ -115,6 +115,15 @@ def quotes_endpoint(symbols: str = Query("")):
     return scanner.fetch_live_quotes(symbols.split(","))
 
 
+@app.get("/api/check")
+def check_ticker_endpoint(
+    symbol: str = Query(..., description="Ticker e.g. RELIANCE, NVDA, GOLD"),
+    market: str = Query("IN", description="IN, US, or COMMODITY"),
+    interval: str = Query("1d", description="1d, 1wk, or 1mo"),
+):
+    return scanner.analyze_single_ticker(symbol, market=market.upper(), interval=interval)
+
+
 @app.get("/api/scan")
 def scan_endpoint(
     interval: str = Query("1d"),
@@ -147,13 +156,6 @@ def scan_endpoint(
         "results": [],
     }
 
-@app.get("/api/check")
-def check_ticker_endpoint(
-    symbol: str = Query(..., description="Ticker e.g. RELIANCE, NVDA, GOLD"),
-    market: str = Query("IN", description="IN, US, or COMMODITY"),
-    interval: str = Query("1d", description="1d, 1wk, or 1mo"),
-):
-    return scanner.analyze_single_ticker(symbol, market=market.upper(), interval=interval)
 
 @app.get("/")
 def dashboard():

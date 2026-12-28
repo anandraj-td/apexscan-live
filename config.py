@@ -3,23 +3,25 @@ from zoneinfo import ZoneInfo
 IST = ZoneInfo("Asia/Kolkata")
 
 # --- Timeframe & Lookback Settings ---
-PERIOD_MAP = {"1d": "2y", "1wk": "5y", "1mo": "max"}
+PERIOD_MAP = {"1d": "2y", "1wk": "5y", "1mo": "10y"}  # 10y avoids giant DataFrames on 1mo
 MIN_BARS_MAP = {"1d": 205, "1wk": 60, "1mo": 30}
 RS_LOOKBACK_MAP = {"1d": 60, "1wk": 13, "1mo": 6}
 EMA50_SLOPE_LOOKBACK_MAP = {"1d": 20, "1wk": 8, "1mo": 3}
+ROC_LOOKBACK_MAP = {"1d": 125, "1wk": 26, "1mo": 6}  # ~6-month momentum
 
 # --- Cache TTLs (seconds) ---
-SCAN_CACHE_TTL = 900       # 15 minutes
-LIQUID_CACHE_TTL = 86400   # 24 hours
+SCAN_CACHE_TTL = 900           # 15 minutes
+LIQUID_CACHE_TTL = 86400       # 24 hours
+FUNDAMENTAL_CACHE_TTL = 86400  # 24 hours
 
-# --- Performance / Threading ---
-PREFILTER_CHUNK_SIZE = 150
-PREFILTER_WORKERS = 2
+# --- Performance / Threading (Tuned for Render 512MB RAM) ---
+PREFILTER_CHUNK_SIZE = 50
+PREFILTER_WORKERS = 1
 PREFILTER_MIN_PRICE = 100.0
 PREFILTER_MIN_TURNOVER_CR = 1.0
 
-SCAN_CHUNK_SIZE = 100
-SCAN_WORKERS = 3
+SCAN_CHUNK_SIZE = 40
+SCAN_WORKERS = 1
 DEFAULT_SCAN_LIMIT = None  # None = scan all NSE EQ stocks from EQUITY_L.csv
 
 # --- Strategy / Option A Safety Rules ---
@@ -36,13 +38,14 @@ HIGH_52W_PROXIMITY_PCT = 0.02   # Within 2% of 52-week / 252-bar high
 HIGH_52W_MIN_RVOL = 1.25
 POCKET_PIVOT_LOOKBACK = 10      # Must beat highest down-day volume in last 10 bars
 
-# --- Fallback Universe ---
-DEFAULT_UNIVERSE = [
-    "ANGELONE.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS",
-    "ICICIBANK.NS", "KOTAKBANK.NS", "AXISBANK.NS", "SBIN.NS", "TATAPOWER.NS",
-    "HCLTECH.NS", "FEDERALBNK.NS", "BEL.NS", "LT.NS", "SUNPHARMA.NS",
-    "DRREDDY.NS", "MARUTI.NS", "M&M.NS", "BAJFINANCE.NS", "BHARTIARTL.NS",
-]
+# --- Multibagger Technical & Fundamental Filters ---
+MB_MIN_ADX = 25.0               # Strong trending regime
+MB_MIN_ROC_PCT = 30.0           # >= +30% 6-month momentum
+MB_MAX_MCAP_CR = 30000.0        # Small & Mid-Cap runway (< ₹30,000 Cr)
+MB_MIN_ROE_PCT = 15.0           # Return on Equity >= 15%
+MB_MIN_REV_GROWTH_PCT = 15.0    # YoY Revenue / Profit Growth >= 15%
+MB_MAX_DEBT_TO_EQUITY = 60.0    # yfinance reports D/E as % (60 = 0.60x)
+
 # --- Individual Ticker Lookup Shortcuts ---
 COMMODITY_MAP = {
     "GOLD": "GC=F",
@@ -52,3 +55,11 @@ COMMODITY_MAP = {
     "NATGAS": "NG=F",
     "COPPER": "HG=F",
 }
+
+# --- Fallback Universe ---
+DEFAULT_UNIVERSE = [
+    "ANGELONE.NS", "RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS",
+    "ICICIBANK.NS", "KOTAKBANK.NS", "AXISBANK.NS", "SBIN.NS", "TATAPOWER.NS",
+    "HCLTECH.NS", "FEDERALBNK.NS", "BEL.NS", "LT.NS", "SUNPHARMA.NS",
+    "DRREDDY.NS", "MARUTI.NS", "M&M.NS", "BAJFINANCE.NS", "BHARTIARTL.NS",
+]

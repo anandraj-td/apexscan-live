@@ -53,12 +53,35 @@ def find_chart_target(
     return round(fallback_t1, 2), "1:2 R:R"
 
 
-def compute_indicators(df: pd.DataFrame) -> Dict[str, Any]:
+def compute_adx(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> float:
+    """Computes ADX(14) trend strength using Wilder smoothing."""
+    try:
+        up_move = high.diff()
+        down_move = -low.diff()
+        plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+        minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+
+        tr = pd.concat(
+            [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
+            axis=1,
+        ).max(axis=1)
+        atr = tr.ewm(alpha=1 / period, adjust=False).mean().replace(0, np.nan)
+        plus_di = 100 * (plus_dm.ewm(alpha=1 / period, adjust=False).mean() / atr)
+        minus_di = 100 * (minus_dm.ewm(alpha=1 / period, adjust=False).mean() / atr)
+        dx = 100 * ((plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan))
+        adx_val = float(dx.ewm(alpha=1 / period, adjust=False).mean().iloc[-1])
+        return round(adx_val, 1) if not np.isnan(adx_val) else 0.0
+    except Exception:
+        return 0.0
+
+
+def compute_indicators(df: pd.DataFrame, interval: str = "1d") -> Dict[str, Any]:
     """Computes heavier technical indicators once for stocks passing Stage 2."""
     close, high, low, vol = df["Close"], df["High"], df["Low"], df["Volume"]
     vol_sma_series = vol.rolling(20).mean()
 
     ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ltp = float(close.iloc[-1])
 
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
@@ -73,7 +96,6 @@ def compute_indicators(df: pd.DataFrame) -> Dict[str, Any]:
     ).max(axis=1)
     atr14_val = float(tr.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1])
     atr50_val = float(tr.ewm(alpha=1 / 50, adjust=False).mean().iloc[-1])
-    ltp = float(close.iloc[-1])
     atr14 = atr14_val if not np.isnan(atr14_val) else ltp * 0.02
     atr50 = atr50_val if not np.isnan(atr50_val) else atr14
 
@@ -85,11 +107,21 @@ def compute_indicators(df: pd.DataFrame) -> Dict[str, Any]:
     prev_low20 = float(low.shift(1).rolling(20).min().iloc[-1])
     range_pct = ((prev_high20 - prev_low20) / prev_low20 * 100) if prev_low20 > 0 else 99.0
 
+    adx = compute_adx(high, low, close, period=14)
+    roc_lb = config.ROC_LOOKBACK_MAP.get(interval, 125)
+    roc_6m = (
+        round(float(((ltp / float(close.iloc[-1 - roc_lb])) - 1.0) * 100), 1)
+        if len(df) > roc_lb
+        else 0.0
+    )
+
     return {
         "ema20": ema20,
         "rsi": rsi,
         "atr14": atr14,
         "atr50": atr50,
+        "adx": adx,
+        "roc_6m": roc_6m,
         "effective_rvol": max(rvol_live, rvol_prev),
         "prev_high20": prev_high20,
         "prev_low20": prev_low20,
@@ -104,18 +136,10 @@ def evaluate_signals(
     ind: Dict[str, Any],
     rs_diff: float,
 ) -> Tuple[int, List[str]]:
-    """
-    Scores all active setup triggers:
-      1. VCP / Tight Range Breakout
-      2. 20/50 EMA Pullback + Bullish Candle
-      3. 52W High Breakout
-      4. Pocket Pivot
-    """
     last, prev = df.iloc[-1], df.iloc[-2]
     rng = max(float(last["High"] - last["Low"]), 1e-6)
     close_pos = (ltp - float(last["Low"])) / rng
 
-    # --- Pattern 1: VCP / Tight Range Breakout ---
     vcp_contracting = ind["atr14"] < ind["atr50"]
     vcp_breakout = (
         (ind["range_pct"] <= config.MAX_RANGE_PCT)
@@ -124,7 +148,6 @@ def evaluate_signals(
         and (ind["effective_rvol"] >= config.VCP_MIN_RVOL)
     )
 
-    # --- Pattern 2: 20 / 50 EMA Pullback ---
     near_ema20 = abs(ltp - ind["ema20"]) / ind["ema20"] <= config.EMA_PROXIMITY_PCT
     near_ema50 = abs(ltp - ema50) / ema50 <= config.EMA_PROXIMITY_PCT
     bull_candle = detect_bullish_candle(last, prev) or detect_bullish_candle(prev, df.iloc[-3])
@@ -133,7 +156,6 @@ def evaluate_signals(
     )
     ema_pullback = (near_ema20 or near_ema50) and (bull_candle is not None) and vol_expand
 
-    # --- Pattern 3: 52W High Breakout ---
     lb_52w = min(len(df) - 1, 252)
     high_52w = float(df["High"].iloc[-1 - lb_52w : -1].max()) if lb_52w > 20 else ind["prev_high20"]
     breakout_52w = (
@@ -143,7 +165,6 @@ def evaluate_signals(
         and ind["effective_rvol"] >= config.HIGH_52W_MIN_RVOL
     )
 
-    # --- Pattern 4: Pocket Pivot ---
     is_up_day = float(last["Close"]) > float(prev["Close"])
     lookback_slice = df.iloc[-1 - config.POCKET_PIVOT_LOOKBACK : -1]
     down_days = lookback_slice[lookback_slice["Close"] < lookback_slice["Open"]]
@@ -193,6 +214,9 @@ def evaluate_signals(
         tags.append("Pocket Pivot")
         score += 15
 
+    if ind["adx"] >= config.MB_MIN_ADX:
+        tags.append(f"ADX {ind['adx']}")
+
     return min(score, 100), tags
 
 
@@ -215,7 +239,6 @@ def analyze_stock_df(
     close, vol = df["Close"], df["Volume"]
     ltp = float(close.iloc[-1])
 
-    # Layer 2 (Fast Exit): Liquidity
     vol_sma = float(vol.rolling(20).mean().iloc[-1])
     if np.isnan(vol_sma):
         vol_sma = 0.0
@@ -225,7 +248,6 @@ def analyze_stock_df(
     if funnel is not None:
         funnel["liquid"] += 1
 
-    # Layer 3 (Fast Exit): Stage 2 Trend
     ema50_s = close.ewm(span=50, adjust=False).mean()
     ema200_s = close.ewm(span=200, adjust=False).mean()
     ema50, ema200 = float(ema50_s.iloc[-1]), float(ema200_s.iloc[-1])
@@ -236,8 +258,7 @@ def analyze_stock_df(
     if funnel is not None:
         funnel["stage2"] += 1
 
-    # Layer 4: Indicators & Relative Strength
-    ind = compute_indicators(df)
+    ind = compute_indicators(df, interval=interval)
     rs_lb = config.RS_LOOKBACK_MAP.get(interval, 60)
     stock_ret_pct = (
         float(((ltp / float(close.iloc[-1 - rs_lb])) - 1.0) * 100) if len(df) > rs_lb else 0.0
@@ -257,6 +278,13 @@ def analyze_stock_df(
     sl = round(min(float(last["Low"]), entry - 1.5 * ind["atr14"]), 2)
     t1, t1_source = find_chart_target(df, entry, sl, ind["prev_high20"], ind["prev_low20"])
 
+    full_ema_stack = ltp > ind["ema20"] > ema50 > ema200
+    mb_tech_ready = (
+        full_ema_stack
+        and ind["adx"] >= config.MB_MIN_ADX
+        and ind["roc_6m"] >= config.MB_MIN_ROC_PCT
+    )
+
     return {
         "ticker": symbol.replace(".NS", ""),
         "ltp": round(ltp, 2),
@@ -266,6 +294,9 @@ def analyze_stock_df(
         "score": score,
         "rvol": round(ind["effective_rvol"], 2),
         "rsi": round(ind["rsi"], 1),
+        "adx": ind["adx"],
+        "roc_6m": ind["roc_6m"],
+        "mb_tech_ready": mb_tech_ready,
         "rs_diff": rs_diff,
         "entry": entry,
         "sl": sl,
