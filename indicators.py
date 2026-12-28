@@ -7,6 +7,41 @@ import pandas as pd
 import config
 
 
+def detect_unusual_accumulation(df: pd.DataFrame) -> Tuple[bool, List[str]]:
+    """
+    Flags sustained unusual price + volume expansion over 10, 15, or 30 trading days
+    compared to the stock's prior 60-day baseline.
+    """
+    if df is None or len(df) < 90:
+        return False, []
+
+    close = df["Close"]
+    vol = df["Volume"]
+
+    base_price = float(close.iloc[-90:-30].mean())
+    base_vol = float(vol.iloc[-90:-30].mean())
+    if base_price <= 0 or base_vol <= 0 or np.isnan(base_price) or np.isnan(base_vol):
+        return False, []
+
+    windows = [
+        (10, 1.8, 8.0),   # 10D: avg vol >= 1.8x, avg price >= +8%
+        (15, 1.7, 10.0),  # 15D: avg vol >= 1.7x, avg price >= +10%
+        (30, 1.5, 15.0),  # 30D: avg vol >= 1.5x, avg price >= +15%
+    ]
+
+    tags: List[str] = []
+    for days, min_vol_mult, min_price_pct in windows:
+        avg_p = float(close.iloc[-days:].mean())
+        avg_v = float(vol.iloc[-days:].mean())
+        vol_mult = avg_v / base_vol
+        price_pct = ((avg_p - base_price) / base_price) * 100.0
+
+        if vol_mult >= min_vol_mult and price_pct >= min_price_pct:
+            tags.append(f"{days}D Surge (Vol {vol_mult:.1f}x, Avg +{price_pct:.0f}%)")
+
+    return bool(tags), tags
+
+
 def detect_bullish_candle(row: pd.Series, prev: pd.Series) -> Optional[str]:
     o, h, l, c = row["Open"], row["High"], row["Low"], row["Close"]
     body = abs(c - o)
@@ -241,7 +276,14 @@ def analyze_stock_df(
     if np.isnan(vol_sma):
         vol_sma = 0.0
     avg_turnover_cr = (ltp * vol_sma) / 1e7
-    if ltp < config.MIN_PRICE or avg_turnover_cr < config.MIN_TURNOVER_CR_MAP.get(interval, 10.0):
+
+    # --- Two-Lane Gate: Standard Liquid OR Unusual 10D/15D/30D Accumulation ---
+    is_accum, accum_tags = detect_unusual_accumulation(df)
+    std_ok = (ltp >= config.MIN_PRICE) and (
+        avg_turnover_cr >= config.MIN_TURNOVER_CR_MAP.get(interval, 10.0)
+    )
+    accum_ok = is_accum and (ltp >= 20.0) and (avg_turnover_cr >= 1.0)
+    if not (std_ok or accum_ok):
         return None
     if funnel is not None:
         funnel["liquid"] += 1
@@ -266,6 +308,11 @@ def analyze_stock_df(
     score, tags = evaluate_signals(df, ltp, ema50, ind, rs_diff)
     if not tags:
         return None
+
+    if is_accum:
+        score = min(100, score + 15)
+        tags.extend(accum_tags)
+
     if funnel is not None:
         funnel["trigger"] += 1
     if score < min_score:

@@ -11,7 +11,13 @@ import requests
 import yfinance as yf
 
 import config
-from indicators import analyze_stock_df, compute_indicators, evaluate_signals, find_chart_target
+from indicators import (
+    analyze_stock_df,
+    compute_indicators,
+    detect_unusual_accumulation,
+    evaluate_signals,
+    find_chart_target,
+)
 
 LIQUID_CACHE: Dict[str, Any] = {"timestamp": 0.0, "symbols": []}
 PREV_CLOSE_CACHE: Dict[str, Any] = {"date": "", "closes": {}}
@@ -144,7 +150,8 @@ def _prefilter_chunk(sub: List[str]) -> List[str]:
     passed: List[str] = []
     quick = None
     try:
-        quick = yf.download(tickers=sub, period="5d", interval="1d", auto_adjust=True, group_by="ticker", threads=False, progress=False)
+        # 3mo lets us catch 10D/15D/30D unusual accumulation vs prior 60D baseline
+        quick = yf.download(tickers=sub, period="3mo", interval="1d", auto_adjust=True, group_by="ticker", threads=False, progress=False)
         if quick is not None and not quick.empty:
             for sym in sub:
                 try:
@@ -152,8 +159,15 @@ def _prefilter_chunk(sub: List[str]) -> List[str]:
                     if df_q.empty:
                         continue
                     last_c = float(df_q["Close"].iloc[-1])
-                    avg_v = float(df_q["Volume"].mean())
-                    if last_c >= config.PREFILTER_MIN_PRICE and (last_c * avg_v) / 1e7 >= config.PREFILTER_MIN_TURNOVER_CR:
+                    avg_v = float(df_q["Volume"].tail(20).mean())
+                    turnover_cr = (last_c * avg_v) / 1e7
+
+                    lane_a = (last_c >= config.PREFILTER_MIN_PRICE) and (turnover_cr >= config.PREFILTER_MIN_TURNOVER_CR)
+                    lane_b = False
+                    if not lane_a and last_c >= 20.0 and turnover_cr >= 0.5:
+                        lane_b, _ = detect_unusual_accumulation(df_q)
+
+                    if lane_a or lane_b:
                         passed.append(sym)
                     del df_q
                 except Exception:
@@ -347,6 +361,11 @@ def analyze_single_ticker(raw_symbol: str, market: str = "IN", interval: str = "
 
     ind = compute_indicators(df, interval=interval)
     score, tags = evaluate_signals(df, ltp, ema50, ind, rs_diff)
+
+    is_accum, accum_tags = detect_unusual_accumulation(df)
+    if is_accum:
+        score = min(100, score + 15) if tags else 0
+        tags = (tags if tags else ["Watchlist"]) + accum_tags
 
     last = df.iloc[-1]
     entry = round(float(last["High"]) * 1.001, 2)
