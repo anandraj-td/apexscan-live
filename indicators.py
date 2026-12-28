@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -270,19 +271,40 @@ def analyze_stock_df(
     if score < min_score:
         return None
 
-    last = df.iloc[-1]
-    entry = round(float(last["High"]) * 1.001, 2)
-    sl = round(min(float(last["Low"]), entry - 1.5 * ind["atr14"]), 2)
+    # --- Time-Aware Reference Candle Lock ---
+    now = datetime.now(config.IST)
+    last_bar_date = df.index[-1].date()
+    before_close = (now.hour, now.minute) < (15, 30)
+
+    is_live_forming = False
+    if interval == "1d":
+        is_live_forming = (last_bar_date == now.date()) and before_close
+    elif interval == "1wk":
+        is_live_forming = (
+            last_bar_date.isocalendar()[:2] == now.date().isocalendar()[:2]
+            and (now.weekday() < 4 or (now.weekday() == 4 and before_close))
+        )
+    elif interval == "1mo":
+        is_live_forming = (last_bar_date.year, last_bar_date.month) == (now.year, now.month)
+
+    ref_bar = df.iloc[-2] if (is_live_forming and len(df) >= 2) else df.iloc[-1]
+    entry = round(float(ref_bar["High"]) * 1.001, 2)
+    sl = round(min(float(ref_bar["Low"]), entry - 1.5 * ind["atr14"]), 2)
     t1, t1_source = find_chart_target(df, entry, sl, ind["prev_high20"], ind["prev_low20"])
 
-    if ltp >= entry:
-        buy_note = f"Triggered above ₹{entry} — buy near 3:00–3:25 PM IST close."
-    elif interval == "1d":
-        buy_note = f"Wait to buy above ₹{entry} (best: 3:00–3:25 PM IST) • SL ₹{sl}."
-    elif interval == "1wk":
-        buy_note = f"Buy on strength above ₹{entry} (best: Friday 3:00–3:25 PM IST)."
+    # --- Extended Check ---
+    dist_pct = ((ltp - entry) / entry) * 100 if entry > 0 else 0.0
+    max_chase = 3.0 if interval == "1d" else 5.0
+
+    if dist_pct < 0:
+        buy_note = f"Wait to buy above ₹{entry} (SL ₹{sl})."
+    elif dist_pct <= max_chase:
+        buy_note = f"In Buy Zone (+{dist_pct:.1f}% above ₹{entry}) — valid entry."
     else:
-        buy_note = f"Positional: accumulate above ₹{entry} near month-end close."
+        buy_note = (
+            f"Extended (+{dist_pct:.1f}% above ₹{entry} pivot) — "
+            f"wait for pullback near 20 EMA (₹{round(ind['ema20'], 2)})."
+        )
 
     full_ema_stack = ltp > ind["ema20"] > ema50 > ema200
     mb_tech_ready = (
