@@ -1,3 +1,6 @@
+import journal
+journal.init_db()
+
 import os
 import secrets
 import threading
