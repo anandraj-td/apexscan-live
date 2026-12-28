@@ -29,7 +29,6 @@ def find_chart_target(
     prev_high20: float,
     prev_low20: float,
 ) -> Tuple[float, str]:
-    """Finds nearest real chart resistance (swing high) above entry, or measured move on breakout."""
     risk = max(entry - sl, entry * 0.005)
     min_target = entry + 1.5 * risk
     fallback_t1 = entry + 2.0 * risk
@@ -54,7 +53,6 @@ def find_chart_target(
 
 
 def compute_adx(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> float:
-    """Computes ADX(14) trend strength using Wilder smoothing."""
     try:
         up_move = high.diff()
         down_move = -low.diff()
@@ -76,7 +74,6 @@ def compute_adx(high: pd.Series, low: pd.Series, close: pd.Series, period: int =
 
 
 def compute_indicators(df: pd.DataFrame, interval: str = "1d") -> Dict[str, Any]:
-    """Computes heavier technical indicators once for stocks passing Stage 2."""
     close, high, low, vol = df["Close"], df["High"], df["Low"], df["Volume"]
     vol_sma_series = vol.rolling(20).mean()
 
@@ -278,6 +275,15 @@ def analyze_stock_df(
     sl = round(min(float(last["Low"]), entry - 1.5 * ind["atr14"]), 2)
     t1, t1_source = find_chart_target(df, entry, sl, ind["prev_high20"], ind["prev_low20"])
 
+    if ltp >= entry:
+        buy_note = f"Triggered above ₹{entry} — buy near 3:00–3:25 PM IST close."
+    elif interval == "1d":
+        buy_note = f"Wait to buy above ₹{entry} (best: 3:00–3:25 PM IST) • SL ₹{sl}."
+    elif interval == "1wk":
+        buy_note = f"Buy on strength above ₹{entry} (best: Friday 3:00–3:25 PM IST)."
+    else:
+        buy_note = f"Positional: accumulate above ₹{entry} near month-end close."
+
     full_ema_stack = ltp > ind["ema20"] > ema50 > ema200
     mb_tech_ready = (
         full_ema_stack
@@ -291,6 +297,7 @@ def analyze_stock_df(
         "direction": "LONG",
         "timeframe": interval,
         "signals": tags,
+        "buy_note": buy_note,
         "score": score,
         "rvol": round(ind["effective_rvol"], 2),
         "rsi": round(ind["rsi"], 1),

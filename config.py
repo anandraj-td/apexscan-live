@@ -27,7 +27,7 @@ DEFAULT_SCAN_LIMIT = None  # None = scan all NSE EQ stocks from EQUITY_L.csv
 # --- Strategy / Option A Safety Rules ---
 MIN_PRICE = 100.0
 MIN_TURNOVER_CR_MAP = {"1d": 10.0, "1wk": 40.0, "1mo": 150.0}
-DEFAULT_MIN_SCORE = 55
+DEFAULT_MIN_SCORE = 80         # Strictly high-conviction setups only
 MAX_RANGE_PCT = 15.0
 VCP_MIN_RVOL = 1.2
 PULLBACK_MIN_RVOL = 1.05

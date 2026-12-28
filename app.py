@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 import config
 import scanner
 
-app = FastAPI(title="Arovik AR Terminal", version="4.2.0")
+app = FastAPI(title="Arovik AR Terminal", version="4.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -27,6 +27,7 @@ SCAN_STATUS: Dict[str, Dict[str, Any]] = {
     "1wk": {"running": False, "progress": "Idle", "done": 0, "total": 0},
     "1mo": {"running": False, "progress": "Idle", "done": 0, "total": 0},
 }
+ALL_SCAN_STATE: Dict[str, Any] = {"running": False, "progress": "Idle"}
 SCAN_LOCK = threading.Lock()
 
 
@@ -38,6 +39,7 @@ def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, 
         with SCAN_LOCK:
             SCAN_STATUS[interval]["progress"] = msg
             SCAN_STATUS[interval]["total"] = total
+            ALL_SCAN_STATE["progress"] = f"[{interval.upper()}] {msg}"
 
     universe = scanner.get_liquid_universe(on_progress=_update_progress)
     chunks = [universe[i : i + config.SCAN_CHUNK_SIZE] for i in range(0, len(universe), config.SCAN_CHUNK_SIZE)]
@@ -80,29 +82,48 @@ def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, 
                 }
                 with SCAN_LOCK:
                     SCAN_STATUS[interval]["done"] = done_count
-                    SCAN_STATUS[interval]["progress"] = f"Batch {done_batches}/{total_chunks} ({done_count}/{len(universe)} liquid)"
+                    msg = f"Batch {done_batches}/{total_chunks} ({done_count}/{len(universe)} liquid)"
+                    SCAN_STATUS[interval]["progress"] = msg
+                    ALL_SCAN_STATE["progress"] = f"[{interval.upper()}] {msg}"
     finally:
         with SCAN_LOCK:
             SCAN_STATUS[interval]["running"] = False
             SCAN_STATUS[interval]["progress"] = "Complete"
 
 
-def trigger_background_scan(interval: str, force: bool = False, min_score: int = config.DEFAULT_MIN_SCORE, strict_regime: bool = True):
-    with SCAN_LOCK:
-        status = SCAN_STATUS.get(interval, {"running": False})
-        cache_entry = SCAN_CACHE.get(interval)
-        is_fresh = cache_entry and (time.time() - cache_entry["timestamp"] < config.SCAN_CACHE_TTL)
-        if status["running"] or (is_fresh and not force):
-            return
-        SCAN_STATUS[interval]["running"] = True
-        SCAN_STATUS[interval]["progress"] = "Queued..."
+def run_all_timeframes_job(min_score: int = config.DEFAULT_MIN_SCORE, strict_regime: bool = True):
+    ALL_SCAN_STATE["running"] = True
+    try:
+        for tf in ("1d", "1wk", "1mo"):
+            with SCAN_LOCK:
+                SCAN_STATUS[tf]["running"] = True
+                SCAN_STATUS[tf]["progress"] = f"Queued ({tf})..."
+                ALL_SCAN_STATE["progress"] = f"Scanning {tf.upper()}..."
+            run_full_scan_job(tf, min_score=min_score, strict_regime=strict_regime)
+    finally:
+        ALL_SCAN_STATE["running"] = False
+        ALL_SCAN_STATE["progress"] = "All timeframes complete"
 
-    threading.Thread(target=run_full_scan_job, args=(interval, min_score, strict_regime), daemon=True).start()
+
+def trigger_all_scans(force: bool = False, min_score: int = config.DEFAULT_MIN_SCORE):
+    with SCAN_LOCK:
+        if ALL_SCAN_STATE["running"]:
+            return
+        all_fresh = all(
+            tf in SCAN_CACHE and (time.time() - SCAN_CACHE[tf]["timestamp"] < config.SCAN_CACHE_TTL)
+            for tf in ("1d", "1wk", "1mo")
+        )
+        if all_fresh and not force:
+            return
+        ALL_SCAN_STATE["running"] = True
+        ALL_SCAN_STATE["progress"] = "Starting 1d → 1wk → 1mo..."
+
+    threading.Thread(target=run_all_timeframes_job, args=(min_score, True), daemon=True).start()
 
 
 @app.on_event("startup")
 def on_startup():
-    trigger_background_scan("1d", force=True)
+    trigger_all_scans(force=True)
 
 
 @app.get("/api/regime")
@@ -124,36 +145,38 @@ def check_ticker_endpoint(
     return scanner.analyze_single_ticker(symbol, market=market.upper(), interval=interval)
 
 
-@app.get("/api/scan")
-def scan_endpoint(
-    interval: str = Query("1d"),
-    min_score: int = Query(config.DEFAULT_MIN_SCORE),
-    strict_regime: bool = Query(True),
-    force: bool = Query(False),
-):
-    if interval not in ("1d", "1wk", "1mo"):
-        interval = "1d"
-    if force or interval not in SCAN_CACHE:
-        trigger_background_scan(interval, force=force, min_score=min_score, strict_regime=strict_regime)
+@app.get("/api/scan-all")
+def scan_all_endpoint(min_score: int = Query(config.DEFAULT_MIN_SCORE), force: bool = Query(False)):
+    if force or not all(tf in SCAN_CACHE for tf in ("1d", "1wk", "1mo")):
+        trigger_all_scans(force=force, min_score=min_score)
 
-    cache_entry = SCAN_CACHE.get(interval)
-    status = SCAN_STATUS[interval]
-    if cache_entry:
-        payload = dict(cache_entry["data"])
-        payload.update({"cached": True, "scanning": status["running"], "progress": status["progress"]})
-        return payload
+    combined = []
+    regime = {"trend": "SCANNING", "nifty_ltp": None, "bias": "WAIT"}
+    total_scanned = 0
+    latest_ts = scanner.now_ist_str()
+
+    for tf in ("1d", "1wk", "1mo"):
+        entry = SCAN_CACHE.get(tf)
+        if entry:
+            d = entry["data"]
+            if tf == "1d":
+                regime = d["regime"]
+                total_scanned = d["total_scanned"]
+                latest_ts = d["timestamp"]
+            for s in d["results"]:
+                if s.get("score", 0) >= min_score:
+                    item = dict(s)
+                    item["timeframe"] = tf
+                    combined.append(item)
 
     return {
-        "timestamp": scanner.now_ist_str(),
-        "interval": interval,
-        "cached": False,
-        "scanning": status["running"],
-        "progress": status["progress"],
-        "regime": {"trend": "SCANNING", "nifty_ltp": None, "bias": "WAIT"},
-        "funnel": {"liquid": 0, "stage2": 0, "trigger": 0},
-        "total_scanned": status["total"],
-        "matches": 0,
-        "results": [],
+        "timestamp": latest_ts,
+        "scanning": ALL_SCAN_STATE["running"],
+        "progress": ALL_SCAN_STATE["progress"],
+        "regime": regime,
+        "total_scanned": total_scanned,
+        "matches": len(combined),
+        "results": combined,
     }
 
 
