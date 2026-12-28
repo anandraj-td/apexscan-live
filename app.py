@@ -135,6 +135,12 @@ def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, 
                     msg = f"Batch {done_batches}/{total_chunks} ({done_count}/{len(universe)} liquid)"
                     SCAN_STATUS[interval]["progress"] = msg
                     ALL_SCAN_STATE["progress"] = f"[{interval.upper()}] {msg}"
+
+        # --- Performance Log: record new In-Buy-Zone triggers & close open hits ---
+        if results:
+            journal.log_triggered_setups(results)
+            price_map = {r["ticker"]: r["ltp"] for r in results if "ticker" in r and "ltp" in r}
+            journal.update_open_trades(price_map)
     finally:
         with SCAN_LOCK:
             SCAN_STATUS[interval]["running"] = False
@@ -231,6 +237,11 @@ def check_ticker_endpoint(
     _user: str = Depends(require_auth),
 ):
     return scanner.analyze_single_ticker(symbol, market=market.upper(), interval=interval)
+
+
+@app.get("/api/journal")
+def journal_endpoint(_user: str = Depends(require_auth)):
+    return journal.get_journal_summary()
 
 
 @app.get("/api/scan-all")

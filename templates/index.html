@@ -49,6 +49,24 @@
     .val { font-weight: 700; font-size: 13px; }
     .meta { margin-top: 8px; font-size: 11px; color: #94a3b8; display: flex; justify-content: space-between; }
     .loading { text-align: center; padding: 40px 10px; color: #94a3b8; font-size: 14px; }
+
+    /* Performance Log */
+    .perf-panel { background: #131b2e; border: 1px solid #1e293b; border-radius: 12px; padding: 14px; margin-top: 18px; }
+    .perf-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+    .perf-head h2 { font-size: 15px; font-weight: 700; color: #38bdf8; }
+    .perf-refresh { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; padding: 5px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 14px; }
+    @media (min-width: 640px) { .kpi-grid { grid-template-columns: repeat(4, 1fr); } }
+    .kpi-box { background: rgba(11,15,25,0.85); border: 1px solid #1e293b; border-radius: 8px; padding: 10px; }
+    .kpi-label { font-size: 10px; color: #64748b; text-transform: uppercase; margin-bottom: 4px; }
+    .kpi-val { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .perf-sub { font-size: 12px; font-weight: 600; color: #94a3b8; margin: 10px 0 6px; }
+    .table-wrap { overflow-x: auto; border: 1px solid #1e293b; border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; min-width: 520px; }
+    thead { background: rgba(11,15,25,0.9); color: #94a3b8; font-size: 10px; text-transform: uppercase; }
+    th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid #1e293b; white-space: nowrap; }
+    tbody tr:last-child td { border-bottom: none; }
+    .empty-row { text-align: center; color: #64748b; padding: 14px; }
   </style>
 </head>
 <body>
@@ -80,6 +98,73 @@
   </div>
   <div id="list" class="loading">Starting automatic scan: Daily → Weekly → Monthly...</div>
 
+  <!-- Performance Log Panel -->
+  <section id="performance-log-panel" class="perf-panel">
+    <div class="perf-head">
+      <h2>📊 Performance Log</h2>
+      <button class="perf-refresh" onclick="loadJournal()">Refresh</button>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-box">
+        <div class="kpi-label">Open Signals</div>
+        <div id="j-open-count" class="kpi-val" style="color:#38bdf8;">0</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-label">Closed / Win Rate</div>
+        <div id="j-win-rate" class="kpi-val" style="color:#4ade80;">0 / 0%</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-label">Avg Win / Loss</div>
+        <div id="j-avg-wl" class="kpi-val" style="color:#e2e8f0;font-size:13px;">+0% / 0%</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-label">Expectancy / Trade</div>
+        <div id="j-expectancy" class="kpi-val" style="color:#facc15;">0.00%</div>
+      </div>
+    </div>
+
+    <div class="perf-sub">Active Open Signals</div>
+    <div class="table-wrap" style="margin-bottom:12px;">
+      <table>
+        <thead>
+          <tr>
+            <th>Ticker</th>
+            <th>TF</th>
+            <th>Score</th>
+            <th>Entry</th>
+            <th>SL</th>
+            <th>Target</th>
+            <th>Opened</th>
+          </tr>
+        </thead>
+        <tbody id="j-open-body">
+          <tr><td colspan="7" class="empty-row">No open signals yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="perf-sub">Closed History</div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Ticker</th>
+            <th>TF</th>
+            <th>Status</th>
+            <th>Entry</th>
+            <th>Exit</th>
+            <th>Net P&amp;L %</th>
+            <th>Closed</th>
+          </tr>
+        </thead>
+        <tbody id="j-closed-body">
+          <tr><td colspan="7" class="empty-row">No closed trades yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <script>
     let pollTimer = null, activeTickers = [], lastPrices = {}, quoteInFlight = false;
 
@@ -94,6 +179,61 @@
         return true;
       }
       return false;
+    }
+
+    async function loadJournal() {
+      try {
+        const res = await fetch('/api/journal');
+        if (handleAuthFail(res)) return;
+        if (!res.ok) return;
+        const data = await res.json();
+        const k = data.kpis || {};
+
+        document.getElementById('j-open-count').textContent = k.total_open ?? 0;
+        document.getElementById('j-win-rate').textContent = `${k.total_closed ?? 0} / ${k.win_rate ?? 0}%`;
+        document.getElementById('j-avg-wl').textContent = `+${k.avg_win ?? 0}% / ${k.avg_loss ?? 0}%`;
+        const exp = k.expectancy ?? 0;
+        document.getElementById('j-expectancy').textContent = `${exp >= 0 ? '+' : ''}${exp}%`;
+
+        const openBody = document.getElementById('j-open-body');
+        if (!data.open_trades || data.open_trades.length === 0) {
+          openBody.innerHTML = '<tr><td colspan="7" class="empty-row">No open signals yet.</td></tr>';
+        } else {
+          openBody.innerHTML = data.open_trades.map(t => `
+            <tr>
+              <td style="font-weight:700;color:#fff;">${t.ticker}</td>
+              <td>${t.timeframe}</td>
+              <td style="color:#4ade80;font-weight:600;">${t.score}</td>
+              <td>₹${t.entry}</td>
+              <td style="color:#f87171;">₹${t.sl}</td>
+              <td style="color:#4ade80;">₹${t.t1}</td>
+              <td style="color:#94a3b8;font-size:11px;">${t.opened_at || ''}</td>
+            </tr>
+          `).join('');
+        }
+
+        const closedBody = document.getElementById('j-closed-body');
+        if (!data.closed_trades || data.closed_trades.length === 0) {
+          closedBody.innerHTML = '<tr><td colspan="7" class="empty-row">No closed trades yet.</td></tr>';
+        } else {
+          closedBody.innerHTML = data.closed_trades.map(t => {
+            const bCls = t.status === 'T1_HIT' ? 'long' : (t.status === 'SL_HIT' ? 'short' : 'neutral');
+            const pnl = t.pnl_pct ?? 0;
+            const pnlCol = pnl >= 0 ? '#4ade80' : '#f87171';
+            return `
+              <tr>
+                <td style="font-weight:700;color:#fff;">${t.ticker}</td>
+                <td>${t.timeframe}</td>
+                <td><span class="badge ${bCls}">${t.status}</span></td>
+                <td>₹${t.entry}</td>
+                <td>₹${t.exit_price ?? '-'}</td>
+                <td style="font-weight:700;color:${pnlCol};">${pnl >= 0 ? '+' : ''}${pnl}%</td>
+                <td style="color:#94a3b8;font-size:11px;">${t.exit_at || ''}</td>
+              </tr>
+            `;
+          }).join('');
+        }
+      } catch (e) {}
     }
 
     async function checkSingleStock() {
@@ -239,6 +379,7 @@
           pollTimer = setTimeout(() => loadScan(false), 5000);
         } else {
           scanMsg.textContent = `Scan: ${data.timestamp} • All 3 Timeframes Ready`;
+          loadJournal();
         }
 
         if (!data.results.length) {
@@ -295,6 +436,7 @@
     startLiveClock();
     setInterval(refreshLivePrices, 5000);
     loadScan(false);
+    loadJournal();
   </script>
 </body>
 </html>
