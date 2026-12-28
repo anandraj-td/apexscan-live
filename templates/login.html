@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arovik AR Terminal — Sign In</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body {
+      background: #0b0f19;
+      color: #e2e8f0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .box {
+      width: 100%;
+      max-width: 380px;
+      background: #131b2e;
+      border: 1px solid #1e293b;
+      border-radius: 14px;
+      padding: 28px 24px;
+    }
+    h1 { font-size: 20px; font-weight: 700; color: #38bdf8; margin-bottom: 6px; }
+    p { font-size: 13px; color: #94a3b8; margin-bottom: 20px; line-height: 1.4; }
+    label { display: block; font-size: 11px; color: #94a3b8; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.5px; }
+    input {
+      width: 100%;
+      background: #0b0f19;
+      color: #e2e8f0;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 11px 12px;
+      font-size: 14px;
+      margin-bottom: 14px;
+      outline: none;
+    }
+    input:focus { border-color: #38bdf8; }
+    button {
+      width: 100%;
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 11px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .msg {
+      margin-top: 14px;
+      font-size: 12px;
+      padding: 9px 10px;
+      border-radius: 8px;
+      display: none;
+    }
+    .err { display: block; background: rgba(239,68,68,0.16); color: #f87171; border: 1px solid rgba(239,68,68,0.35); }
+    .warn { display: block; background: rgba(234,179,8,0.14); color: #fde047; border: 1px solid rgba(234,179,8,0.35); }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>⚡ Arovik AR Terminal</h1>
+    <p>Invite-only access. Enter your authorized email to continue.</p>
+    <form onsubmit="handleLogin(event)">
+      <label for="email">Invited Email</label>
+      <input id="email" type="email" placeholder="you@example.com" required autocomplete="email" />
+      <button id="btn" type="submit">Login</button>
+    </form>
+    <div id="msg" class="msg"></div>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const msgEl = document.getElementById('msg');
+    if (params.get('reason') === 'session') {
+      msgEl.className = 'msg warn';
+      msgEl.textContent = 'Logged out: this email was signed in from another device.';
+    }
+
+    async function handleLogin(e) {
+      e.preventDefault();
+      const email = document.getElementById('email').value.trim();
+      const btn = document.getElementById('btn');
+      btn.disabled = true;
+      btn.textContent = 'Signing in...';
+      msgEl.className = 'msg';
+
+      try {
+        const res = await fetch('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          msgEl.className = 'msg err';
+          msgEl.textContent = data.detail || 'Access denied.';
+          btn.disabled = false;
+          btn.textContent = 'Login';
+          return;
+        }
+        window.location.href = '/';
+      } catch (err) {
+        msgEl.className = 'msg err';
+        msgEl.textContent = 'Network error. Please try again.';
+        btn.disabled = false;
+        btn.textContent = 'Login';
+      }
+    }
+  </script>
+</body>
+</html>

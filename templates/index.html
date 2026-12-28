@@ -1,3 +1,4 @@
+hi
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -11,7 +12,7 @@
     h1 { font-size: 16px; font-weight: 700; color: #38bdf8; white-space: nowrap; }
     .controls { display: flex; gap: 6px; align-items: center; }
     select { background: #131b2e; color: #e2e8f0; border: 1px solid #334155; padding: 7px 8px; border-radius: 8px; font-size: 12px; font-weight: 600; }
-    button { background: #2563eb; color: #fff; border: none; padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; }
+    button { background: #2563eb; color: #fff; border: none; padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
     .search-bar { display: flex; gap: 6px; margin-bottom: 10px; }
     .search-bar input { flex: 1; background: #131b2e; color: #e2e8f0; border: 1px solid #334155; padding: 8px 10px; border-radius: 8px; font-size: 12px; text-transform: uppercase; }
     .regime { background: #131b2e; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; gap: 6px; }
@@ -56,6 +57,7 @@
     <h1>⚡ Arovik AR Terminal</h1>
     <div class="controls">
       <button onclick="loadScan(true)">Rescan All</button>
+      <button onclick="logout()" style="background:#334155;">Logout</button>
     </div>
   </div>
 
@@ -82,6 +84,19 @@
   <script>
     let pollTimer = null, activeTickers = [], lastPrices = {}, quoteInFlight = false;
 
+    async function logout() {
+      await fetch('/api/logout', { method: 'POST' });
+      window.location.href = '/';
+    }
+
+    function handleAuthFail(res) {
+      if (res.status === 401) {
+        window.location.href = '/?reason=session';
+        return true;
+      }
+      return false;
+    }
+
     async function checkSingleStock() {
       const sym = document.getElementById('search-sym').value.trim();
       const mkt = document.getElementById('search-mkt').value;
@@ -90,6 +105,7 @@
       box.innerHTML = '<div class="card" style="text-align:center;color:#94a3b8;">Analyzing ' + sym.toUpperCase() + '...</div>';
       try {
         const res = await fetch(`/api/check?symbol=${encodeURIComponent(sym)}&market=${mkt}&interval=1d`);
+        if (handleAuthFail(res)) return;
         const s = await res.json();
         if (s.error) {
           box.innerHTML = `<div class="card" style="color:#f87171;">${s.error}</div>`;
@@ -173,6 +189,7 @@
       quoteInFlight = true;
       try {
         const res = await fetch(`/api/quotes?symbols=${activeTickers.join(',')}`);
+        if (handleAuthFail(res)) return;
         const data = await res.json();
         const q = data.quotes || {};
         if (q.NIFTY50) {
@@ -199,7 +216,8 @@
       if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
       const list = document.getElementById('list');
       try {
-        const res = await fetch(`/api/scan-all?min_score=80&force=${force}`);
+        const res = await fetch(`/api/scan-all?min_score=90&force=${force}`);
+        if (handleAuthFail(res)) return;
         const data = await res.json();
         const r = data.regime;
         const rClass = r.trend === 'UPTREND' ? 'long' : r.trend === 'DOWNTREND' ? 'short' : 'neutral';
@@ -212,9 +230,9 @@
             <span id="nifty-chg" class="chg"></span>
             <span id="nifty-badge" class="badge ${rClass}">${r.trend}</span>
           </div>
-          <div style="font-size:11px;color:#94a3b8;white-space:nowrap;">${data.matches} picks (≥80)</div>`;
+          <div style="font-size:11px;color:#94a3b8;white-space:nowrap;">${data.matches} picks (≥90)</div>`;
 
-        document.getElementById('funnel').innerHTML = `<span>Daily (Slate) → Weekly (Gold) → Monthly (Sky Blue)</span><span>Score ≥ 80</span>`;
+        document.getElementById('funnel').innerHTML = `<span>Daily (Slate) → Weekly (Gold) → Monthly (Sky Blue)</span><span>Score ≥ 90</span>`;
 
         const scanMsg = document.getElementById('scan-msg');
         if (data.scanning) {
@@ -228,7 +246,7 @@
           activeTickers = [];
           list.innerHTML = data.scanning
             ? `<div class="loading">Scanning 1d → 1wk → 1mo...<br/>${data.progress}</div>`
-            : '<div class="loading">No stocks currently score 80+ across Daily, Weekly, or Monthly.</div>';
+            : '<div class="loading">No stocks currently score 90+ across Daily, Weekly, or Monthly.</div>';
           return;
         }
 

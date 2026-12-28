@@ -1,25 +1,33 @@
 import os
+import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Set
 
-from fastapi import FastAPI, Query
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 import config
 import scanner
 
-app = FastAPI(title="Arovik AR Terminal", version="4.3.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+# Disable auto-generated /docs, /redoc, /openapi.json so routes aren't exposed publicly
+app = FastAPI(
+    title="Arovik AR Terminal",
+    version="4.4.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ALLOWED_USERS_FILE = os.path.join(BASE_DIR, "allowed_users.txt")
+COOKIE_NAME = "ar_session"
+
+# Single active session per email: { "xyd@gmail.com": "secure_random_token" }
+ACTIVE_SESSIONS: Dict[str, str] = {}
+SESSION_LOCK = threading.Lock()
 
 SCAN_CACHE: Dict[str, Dict[str, Any]] = {}
 SCAN_STATUS: Dict[str, Dict[str, Any]] = {
@@ -29,6 +37,45 @@ SCAN_STATUS: Dict[str, Dict[str, Any]] = {
 }
 ALL_SCAN_STATE: Dict[str, Any] = {"running": False, "progress": "Idle"}
 SCAN_LOCK = threading.Lock()
+
+
+class LoginRequest(BaseModel):
+    email: str
+
+
+def load_allowed_emails() -> Set[str]:
+    if not os.path.exists(ALLOWED_USERS_FILE):
+        return set()
+    emails: Set[str] = set()
+    with open(ALLOWED_USERS_FILE, "r", encoding="utf-8") as f:
+        for line in f:
+            clean = line.strip().lower()
+            if clean and not clean.startswith("#"):
+                emails.add(clean)
+    return emails
+
+
+def get_valid_session_email(request: Request) -> Optional[str]:
+    raw = request.cookies.get(COOKIE_NAME)
+    if not raw or ":" not in raw:
+        return None
+    email, token = raw.split(":", 1)
+    email = email.strip().lower()
+    with SESSION_LOCK:
+        expected = ACTIVE_SESSIONS.get(email)
+    if expected and secrets.compare_digest(expected, token):
+        return email
+    return None
+
+
+def require_auth(request: Request) -> str:
+    email = get_valid_session_email(request)
+    if not email:
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired or signed in from another device.",
+        )
+    return email
 
 
 def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, strict_regime: bool = True):
@@ -126,13 +173,50 @@ def on_startup():
     trigger_all_scans(force=True)
 
 
+# --- Auth Endpoints ---
+@app.post("/api/login")
+def login_endpoint(body: LoginRequest, response: Response):
+    email = body.email.strip().lower()
+    allowed = load_allowed_emails()
+    if email not in allowed:
+        raise HTTPException(status_code=403, detail="This email is not authorized.")
+
+    token = secrets.token_urlsafe(32)
+    with SESSION_LOCK:
+        # Overwriting kicks out any previous session using the same email
+        ACTIVE_SESSIONS[email] = token
+
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=f"{email}:{token}",
+        httponly=True,
+        samesite="lax",
+        max_age=86400 * 7,
+    )
+    return {"ok": True, "email": email}
+
+
+@app.post("/api/logout")
+def logout_endpoint(request: Request, response: Response):
+    raw = request.cookies.get(COOKIE_NAME)
+    if raw and ":" in raw:
+        email, token = raw.split(":", 1)
+        email = email.strip().lower()
+        with SESSION_LOCK:
+            if ACTIVE_SESSIONS.get(email) == token:
+                ACTIVE_SESSIONS.pop(email, None)
+    response.delete_cookie(COOKIE_NAME)
+    return {"ok": True}
+
+
+# --- Protected API Endpoints ---
 @app.get("/api/regime")
-def regime_endpoint(interval: str = Query("1d")):
+def regime_endpoint(interval: str = Query("1d"), _user: str = Depends(require_auth)):
     return scanner.get_nifty_regime_and_rs(interval=interval, period=config.PERIOD_MAP.get(interval, "2y"))
 
 
 @app.get("/api/quotes")
-def quotes_endpoint(symbols: str = Query("")):
+def quotes_endpoint(symbols: str = Query(""), _user: str = Depends(require_auth)):
     return scanner.fetch_live_quotes(symbols.split(","))
 
 
@@ -141,12 +225,17 @@ def check_ticker_endpoint(
     symbol: str = Query(..., description="Ticker e.g. RELIANCE, NVDA, GOLD"),
     market: str = Query("IN", description="IN, US, or COMMODITY"),
     interval: str = Query("1d", description="1d, 1wk, or 1mo"),
+    _user: str = Depends(require_auth),
 ):
     return scanner.analyze_single_ticker(symbol, market=market.upper(), interval=interval)
 
 
 @app.get("/api/scan-all")
-def scan_all_endpoint(min_score: int = Query(config.DEFAULT_MIN_SCORE), force: bool = Query(False)):
+def scan_all_endpoint(
+    min_score: int = Query(config.DEFAULT_MIN_SCORE),
+    force: bool = Query(False),
+    _user: str = Depends(require_auth),
+):
     if force or not all(tf in SCAN_CACHE for tf in ("1d", "1wk", "1mo")):
         trigger_all_scans(force=force, min_score=min_score)
 
@@ -181,6 +270,7 @@ def scan_all_endpoint(min_score: int = Query(config.DEFAULT_MIN_SCORE), force: b
 
 
 @app.get("/")
-def dashboard():
-    template_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", "index.html")
-    return FileResponse(template_path)
+def dashboard(request: Request):
+    if not get_valid_session_email(request):
+        return FileResponse(os.path.join(BASE_DIR, "templates", "login.html"))
+    return FileResponse(os.path.join(BASE_DIR, "templates", "index.html"))

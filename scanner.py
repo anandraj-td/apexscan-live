@@ -67,7 +67,6 @@ def get_all_nse_symbols(limit: Optional[int] = config.DEFAULT_SCAN_LIMIT) -> Lis
 
 
 def get_multibagger_profile(yf_sym: str, mb_tech_ready: bool = False) -> Dict[str, Any]:
-    """Fetches & caches 24h fundamentals via yfinance for matched stocks."""
     now = time.time()
     cached = FUNDAMENTAL_CACHE.get(yf_sym)
     if cached and (now - cached["ts"] < config.FUNDAMENTAL_CACHE_TTL):
