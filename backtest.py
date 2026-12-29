@@ -14,13 +14,13 @@ from indicators import (
     compute_indicators,
     detect_unusual_accumulation,
     evaluate_signals,
-    find_chart_target,
 )
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
 MAX_HOLD_DAYS = 20
 BT_CHUNK_SIZE = 25  # Safe for Render 512MB RAM
+FIB_LOOKBACK = 40
 
 
 def _get_conn():
@@ -138,6 +138,22 @@ def _extract_df(batch: pd.DataFrame, sym: str) -> pd.DataFrame:
     return batch.dropna().copy()
 
 
+def _compute_fib_t1_sl(df_slice: pd.DataFrame, lookback: int = FIB_LOOKBACK):
+    """Computes Fib 61.8% retracement Stop Loss and Swing High Target 1."""
+    recent = df_slice.iloc[-lookback:]
+    swing_high = float(recent["High"].max())
+    swing_low = float(recent["Low"].min())
+    rng = swing_high - swing_low
+    if rng <= 0:
+        return None, None
+
+    pullback_low = float(df_slice["Low"].iloc[-5:].min())
+    fib_618 = swing_high - (0.618 * rng)
+    sl = round(min(fib_618, pullback_low) * 0.995, 2)
+    t1 = round(swing_high, 2)
+    return sl, t1
+
+
 def _simulate_stock(
     sym: str,
     df: pd.DataFrame,
@@ -154,11 +170,11 @@ def _simulate_stock(
     ema50_s = close.ewm(span=50, adjust=False).mean()
     ema200_s = close.ewm(span=200, adjust=False).mean()
 
-    i = 252  # 1-year warm-up buffer for 200 EMA & 52W high
+    i = 252  # 1-year warm-up buffer
     n = len(df)
     while i < n - 2:
         dt = df.index[i]
-        # 1. Strict UPTREND market regime (skip DOWNTREND and choppy SIDEWAYS)
+        # 1. Strict UPTREND market regime
         if dt in nifty_close.index:
             nc = float(nifty_close.loc[dt])
             ne20 = float(nifty_ema20.loc[dt])
@@ -180,7 +196,6 @@ def _simulate_stock(
         df_slice = df.iloc[: i + 1]
         ind = compute_indicators(df_slice, interval="1d")
 
-        # Require minimum RVOL >= 1.2x (drops low-conviction breakouts)
         if ind["effective_rvol"] < 1.2:
             i += 1
             continue
@@ -198,9 +213,9 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Filter out worst-performing setups (50 EMA Pullback & Other)
+        # Focus strictly on proven 20 EMA Pullback setup
         tags_str = ", ".join(tags)
-        if not any(k in tags_str for k in ("VCP", "Pocket", "20 EMA")):
+        if "20 EMA" not in tags_str:
             i += 1
             continue
 
@@ -213,17 +228,15 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 4. Exact live pivot entry, slightly wider SL (2.0 * ATR), and Target 1
+        # 4. Exact live pivot entry + Fib 61.8% SL + Swing High Target 1
         ref_bar = df.iloc[i]
         entry_above = round(float(ref_bar["High"]) * 1.001, 2)
-        sl = round(min(float(ref_bar["Low"]), entry_above - 2.0 * ind["atr14"]), 2)
-        t1, t1_source = find_chart_target(df_slice, entry_above, sl, ind["prev_high20"], ind["prev_low20"])
-
-        if entry_above <= sl or t1 <= entry_above:
+        sl, t1 = _compute_fib_t1_sl(df_slice, lookback=FIB_LOOKBACK)
+        if sl is None or t1 is None or entry_above <= sl or t1 <= entry_above:
             i += 1
             continue
 
-        # 5. Check next day (i + 1) to see if price actually triggers entry_above
+        # 5. Next day pivot trigger + 3% chase limit
         next_bar = df.iloc[i + 1]
         next_open = float(next_bar["Open"])
         next_high = float(next_bar["High"])
@@ -233,14 +246,12 @@ def _simulate_stock(
             continue
 
         entry_price = round(max(next_open, entry_above), 2)
-
-        # Skip if gap-up already pushed it beyond the live chase limit (+3%)
         dist_pct = ((entry_price - entry_above) / entry_above) * 100.0
         if dist_pct > 3.0:
             i += 1
             continue
 
-        # 6. Walk forward for exit starting day after entry (i + 2)
+        # 6. Walk forward for exit (Target 1 only, starting i + 2)
         exit_idx = min(i + 1 + MAX_HOLD_DAYS, n - 1)
         status = "TIME_EXIT"
         exit_price = float(df.iloc[exit_idx]["Close"])
@@ -274,7 +285,7 @@ def _simulate_stock(
                 "entry_price": entry_price,
                 "sl": sl,
                 "t1": t1,
-                "t1_source": t1_source,
+                "t1_source": "Fib Swing High",
                 "ema20": round(ind["ema20"], 2),
                 "exit_price": round(exit_price, 2),
                 "pnl_pct": net_pnl,
@@ -285,7 +296,7 @@ def _simulate_stock(
                 "signals": ", ".join(tags)[:250],
             }
         )
-        i = exit_idx + 1  # No overlapping trades in same stock
+        i = exit_idx + 1
 
     return trades
 
@@ -295,10 +306,10 @@ def run_nifty500_backtest(
     min_score: int = config.DEFAULT_MIN_SCORE,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Runs Nifty 500 daily backtest and saves full indicator snapshot + trades into Neon Postgres."""
+    """Runs Nifty 500 daily backtest and saves summary + trades into Neon Postgres."""
     init_backtest_db()
     symbols = get_nifty500_symbols()
-    period = f"{test_years + 1}y"  # +1 year warm-up
+    period = f"{test_years + 1}y"
 
     if on_progress:
         on_progress("Downloading NIFTY 50 benchmark...")
@@ -367,7 +378,7 @@ def run_nifty500_backtest(
                     RETURNING id;
                     """,
                     (
-                        f"Nifty 500 v2 ({test_years}Y, UPTREND, RVOL>=1.2, 2xATR)",
+                        f"Nifty 500 v3 ({test_years}Y, 20EMA, Fib T1/SL)",
                         len(symbols),
                         test_years,
                         min_score,

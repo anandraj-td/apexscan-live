@@ -192,7 +192,8 @@ def trigger_all_scans(force: bool = False, min_score: int = config.DEFAULT_MIN_S
 
 @app.on_event("startup")
 def on_startup():
-    trigger_all_scans(force=True)
+    pass
+    #trigger_all_scans(force=True)
 
 
 # --- Auth Endpoints ---
