@@ -262,8 +262,8 @@ def _simulate_stock(
                 exit_price = t1
                 exit_idx = j
                 break
-            if active_sl < entry_price and hi >= be_trigger:
-                active_sl = entry_price
+            #if active_sl < entry_price and hi >= be_trigger:
+            #   active_sl = entry_price
 
         raw_pnl = ((exit_price - entry_price) / entry_price) * 100.0
         net_pnl = round(raw_pnl - ESTIMATED_ROUNDTRIP_COST_PCT, 2)
