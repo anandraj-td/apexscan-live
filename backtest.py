@@ -19,7 +19,7 @@ from indicators import (
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
-MAX_HOLD_DAYS = 60  # Test 60D vs 20D baseline
+MAX_HOLD_DAYS = 20  # Reverted to winning 20D baseline
 BT_CHUNK_SIZE = 25  # Safe for Render 512MB RAM
 
 
@@ -197,9 +197,9 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Pure 20 EMA Pullback ONLY (excludes Pocket Pivot overlaps)
+        # Test A: Pure 20 EMA Pullback ONLY (excludes Pocket Pivot + Bullish Engulfing)
         tags_str = ", ".join(tags)
-        if "20 EMA" not in tags_str or "Pocket" in tags_str:
+        if "20 EMA" not in tags_str or "Pocket" in tags_str or "Bullish Engulfing" in tags_str:
             i += 1
             continue
 
@@ -369,7 +369,7 @@ def run_nifty500_backtest(
                     RETURNING id;
                     """,
                     (
-                        f"Nifty 500 v8 ({test_years}Y, Pure 20EMA, 2xATR, {MAX_HOLD_DAYS}D)",
+                        f"Nifty 500 v9 ({test_years}Y, Pure 20EMA, No Engulfing, {MAX_HOLD_DAYS}D)",
                         len(symbols),
                         test_years,
                         min_score,
