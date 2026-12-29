@@ -1,7 +1,20 @@
-import journal
-journal.init_db()
+import os
+import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, Optional, Set
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 import backtest
+import config
+import journal
+import scanner
+
+journal.init_db()
 backtest.init_backtest_db()
 
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
@@ -14,20 +27,6 @@ def require_admin(request: Request) -> str:
     if not ADMIN_EMAIL or email != ADMIN_EMAIL:
         raise HTTPException(status_code=403, detail="Admin access only.")
     return email
-
-import os
-import secrets
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, Optional, Set
-
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
-
-import config
-import scanner
 
 # Disable auto-generated /docs, /redoc, /openapi.json so routes aren't exposed publicly
 app = FastAPI(
