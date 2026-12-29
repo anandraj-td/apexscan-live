@@ -19,7 +19,7 @@ from indicators import (
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
-MAX_HOLD_DAYS = 20  # Reverted to winning 20D baseline
+MAX_HOLD_DAYS = 20  # Winning 20D baseline
 BT_CHUNK_SIZE = 25  # Safe for Render 512MB RAM
 
 
@@ -154,6 +154,11 @@ def _simulate_stock(
     ema50_s = close.ewm(span=50, adjust=False).mean()
     ema200_s = close.ewm(span=200, adjust=False).mean()
 
+    # Weekly Close > Weekly EMA20 (strictly prior completed week, no look-ahead)
+    wk_close = close.resample("W-FRI").last().dropna()
+    wk_ema20 = wk_close.ewm(span=20, adjust=False).mean()
+    wk_uptrend = (wk_close > wk_ema20).shift(1).reindex(df.index, method="ffill").fillna(False)
+
     i = 252  # 1-year warm-up buffer
     n = len(df)
     while i < n - 2:
@@ -167,7 +172,12 @@ def _simulate_stock(
                 i += 1
                 continue
 
-        # 2. Stage 2 Uptrend check
+        # 2. Test C: Weekly Trend Alignment check
+        if not bool(wk_uptrend.iloc[i]):
+            i += 1
+            continue
+
+        # 3. Stage 2 Uptrend check
         ltp = float(close.iloc[i])
         e50 = float(ema50_s.iloc[i])
         e200 = float(ema200_s.iloc[i])
@@ -176,7 +186,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 3. Exact live scanner indicators, RS, and scoring
+        # 4. Exact live scanner indicators, RS, and scoring
         df_slice = df.iloc[: i + 1]
         ind = compute_indicators(df_slice, interval="1d")
 
@@ -212,7 +222,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 4. Run 2 baseline pivot entry, 2.0 * ATR SL, and chart Target 1
+        # 5. Run 2 baseline pivot entry, 2.0 * ATR SL, and chart Target 1
         ref_bar = df.iloc[i]
         entry_above = round(float(ref_bar["High"]) * 1.001, 2)
         sl = round(min(float(ref_bar["Low"]), entry_above - 2.0 * ind["atr14"]), 2)
@@ -222,7 +232,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 5. Next day pivot trigger + 3% chase limit
+        # 6. Next day pivot trigger + 3% chase limit
         next_bar = df.iloc[i + 1]
         next_open = float(next_bar["Open"])
         next_high = float(next_bar["High"])
@@ -242,7 +252,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 6. Walk forward for exit (fixed SL & T1, no breakeven ratchet, starting i + 2)
+        # 7. Walk forward for exit (fixed SL & T1, no breakeven ratchet, starting i + 2)
         exit_idx = min(i + 1 + MAX_HOLD_DAYS, n - 1)
         status = "TIME_EXIT"
         exit_price = float(df.iloc[exit_idx]["Close"])
@@ -369,7 +379,7 @@ def run_nifty500_backtest(
                     RETURNING id;
                     """,
                     (
-                        f"Nifty 500 v9 ({test_years}Y, Pure 20EMA, No Engulfing, {MAX_HOLD_DAYS}D)",
+                        f"Nifty 500 v10 ({test_years}Y, Pure 20EMA, No Engulfing, Weekly EMA20, {MAX_HOLD_DAYS}D)",
                         len(symbols),
                         test_years,
                         min_score,
