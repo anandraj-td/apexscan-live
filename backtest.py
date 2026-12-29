@@ -1,0 +1,404 @@
+import gc
+import io
+import os
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+import psycopg2
+from psycopg2.extras import RealDictCursor
+import requests
+import yfinance as yf
+
+import config
+from indicators import (
+    compute_indicators,
+    detect_unusual_accumulation,
+    evaluate_signals,
+    find_chart_target,
+)
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
+MAX_HOLD_DAYS = 20
+BT_CHUNK_SIZE = 25  # Small chunks to stay safe on Render 512MB RAM
+
+
+def _get_conn():
+    if not DATABASE_URL:
+        return None
+    return psycopg2.connect(DATABASE_URL)
+
+
+def init_backtest_db() -> bool:
+    """Auto-creates backtest_runs and backtest_trades tables in Neon Postgres."""
+    conn = _get_conn()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS backtest_runs (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(64) NOT NULL,
+                    universe_count INT NOT NULL DEFAULT 0,
+                    test_years INT NOT NULL DEFAULT 3,
+                    min_score INT NOT NULL DEFAULT 90,
+                    total_trades INT NOT NULL DEFAULT 0,
+                    win_rate NUMERIC(6, 2) DEFAULT 0,
+                    avg_win NUMERIC(8, 2) DEFAULT 0,
+                    avg_loss NUMERIC(8, 2) DEFAULT 0,
+                    expectancy NUMERIC(8, 2) DEFAULT 0,
+                    max_consec_losses INT DEFAULT 0,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+
+                CREATE TABLE IF NOT EXISTS backtest_trades (
+                    id SERIAL PRIMARY KEY,
+                    run_id INT NOT NULL REFERENCES backtest_runs(id) ON DELETE CASCADE,
+                    ticker VARCHAR(32) NOT NULL,
+                    entry_date DATE NOT NULL,
+                    exit_date DATE NOT NULL,
+                    status VARCHAR(16) NOT NULL,
+                    score INT NOT NULL,
+                    entry_price NUMERIC(12, 2) NOT NULL,
+                    sl NUMERIC(12, 2) NOT NULL,
+                    t1 NUMERIC(12, 2) NOT NULL,
+                    exit_price NUMERIC(12, 2) NOT NULL,
+                    pnl_pct NUMERIC(8, 2) NOT NULL,
+                    signals TEXT DEFAULT ''
+                );
+                """
+            )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        return False
+    finally:
+        conn.close()
+
+
+def get_nifty500_symbols() -> List[str]:
+    """Fetches official Nifty 500 list from NSE; falls back to EQUITY_L.csv top 500."""
+    url = "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv"
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+        if r.status_code == 200 and "Symbol" in r.text:
+            df = pd.read_csv(io.StringIO(r.text))
+            df.columns = [c.strip() for c in df.columns]
+            syms = [f"{str(s).strip()}.NS" for s in df["Symbol"].dropna().tolist() if str(s).strip()]
+            if len(syms) >= 400:
+                return syms
+    except Exception:
+        pass
+
+    local_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "EQUITY_L.csv")
+    if os.path.exists(local_path):
+        try:
+            df = pd.read_csv(local_path)
+            df.columns = [c.strip() for c in df.columns]
+            if "SERIES" in df.columns:
+                df = df[df["SERIES"].astype(str).str.strip() == "EQ"]
+            syms = [f"{str(s).strip()}.NS" for s in df["SYMBOL"].dropna().tolist() if str(s).strip()]
+            return syms[:500]
+        except Exception:
+            pass
+    return config.DEFAULT_UNIVERSE
+
+
+def _extract_df(batch: pd.DataFrame, sym: str) -> pd.DataFrame:
+    if batch is None or batch.empty:
+        return pd.DataFrame()
+    if isinstance(batch.columns, pd.MultiIndex):
+        lvl0 = batch.columns.get_level_values(0)
+        lvl1 = batch.columns.get_level_values(1)
+        if sym in lvl0:
+            return batch[sym].dropna().copy()
+        if sym in lvl1:
+            return batch.xs(sym, axis=1, level=1).dropna().copy()
+        return pd.DataFrame()
+    return batch.dropna().copy()
+
+
+def _simulate_stock(
+    sym: str,
+    df: pd.DataFrame,
+    nifty_close: pd.Series,
+    nifty_ema20: pd.Series,
+    nifty_ema50: pd.Series,
+    min_score: int,
+) -> List[Dict[str, Any]]:
+    trades: List[Dict[str, Any]] = []
+    if df is None or len(df) < 260:
+        return trades
+
+    close = df["Close"]
+    ema50_s = close.ewm(span=50, adjust=False).mean()
+    ema200_s = close.ewm(span=200, adjust=False).mean()
+
+    i = 252  # 1-year warm-up buffer for 200 EMA & 52W high
+    n = len(df)
+    while i < n - 2:
+        dt = df.index[i]
+        # Market regime check on day i (no look-ahead)
+        if dt in nifty_close.index:
+            nc = float(nifty_close.loc[dt])
+            ne20 = float(nifty_ema20.loc[dt])
+            ne50 = float(nifty_ema50.loc[dt])
+            if nc < ne20 and ne20 < ne50:
+                i += 1
+                continue
+
+        ltp = float(close.iloc[i])
+        e50 = float(ema50_s.iloc[i])
+        e200 = float(ema200_s.iloc[i])
+        e50_prev = float(ema50_s.iloc[i - 20])
+        if not ((ltp > e50) and (e50 > e200) and (e50 > e50_prev)):
+            i += 1
+            continue
+
+        df_slice = df.iloc[: i + 1]
+        ind = compute_indicators(df_slice, interval="1d")
+
+        # RS vs Nifty over 60 bars
+        stock_ret = ((ltp / float(close.iloc[i - 60])) - 1.0) * 100.0
+        bench_ret = 0.0
+        if dt in nifty_close.index:
+            idx_pos = nifty_close.index.get_loc(dt)
+            if isinstance(idx_pos, int) and idx_pos >= 60:
+                bench_ret = ((float(nifty_close.iloc[idx_pos]) / float(nifty_close.iloc[idx_pos - 60])) - 1.0) * 100.0
+        rs_diff = round(stock_ret - bench_ret, 2)
+
+        score, tags = evaluate_signals(df_slice, ltp, e50, ind, rs_diff)
+        if not tags:
+            i += 1
+            continue
+
+        is_accum, accum_tags = detect_unusual_accumulation(df_slice)
+        if is_accum:
+            score = min(100, score + 15)
+            tags.extend(accum_tags)
+
+        if score < min_score:
+            i += 1
+            continue
+
+        # Trigger hit: enter on next day open if valid, else skip
+        entry_bar = df.iloc[i + 1]
+        entry_price = round(float(entry_bar["Open"]), 2)
+        ref_low = float(df.iloc[i]["Low"])
+        sl = round(min(ref_low, entry_price - 1.5 * ind["atr14"]), 2)
+        t1, _ = find_chart_target(df_slice, entry_price, sl, ind["prev_high20"], ind["prev_low20"])
+
+        if entry_price <= sl or t1 <= entry_price:
+            i += 1
+            continue
+
+        # Walk forward for exit (conservative: SL wins ties on same bar)
+        exit_idx = min(i + 1 + MAX_HOLD_DAYS, n - 1)
+        status = "TIME_EXIT"
+        exit_price = float(df.iloc[exit_idx]["Close"])
+
+        for j in range(i + 1, min(i + 1 + MAX_HOLD_DAYS + 1, n)):
+            lo = float(df.iloc[j]["Low"])
+            hi = float(df.iloc[j]["High"])
+            if lo <= sl:
+                status = "SL_HIT"
+                exit_price = sl
+                exit_idx = j
+                break
+            if hi >= t1:
+                status = "T1_HIT"
+                exit_price = t1
+                exit_idx = j
+                break
+
+        raw_pnl = ((exit_price - entry_price) / entry_price) * 100.0
+        net_pnl = round(raw_pnl - ESTIMATED_ROUNDTRIP_COST_PCT, 2)
+
+        trades.append(
+            {
+                "ticker": sym.replace(".NS", ""),
+                "entry_date": df.index[i + 1].date(),
+                "exit_date": df.index[exit_idx].date(),
+                "status": status,
+                "score": int(score),
+                "entry_price": entry_price,
+                "sl": sl,
+                "t1": t1,
+                "exit_price": round(exit_price, 2),
+                "pnl_pct": net_pnl,
+                "signals": ", ".join(tags)[:250],
+            }
+        )
+        i = exit_idx + 1  # No overlapping trades in same stock
+
+    return trades
+
+
+def run_nifty500_backtest(
+    test_years: int = 3,
+    min_score: int = config.DEFAULT_MIN_SCORE,
+    on_progress: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Runs Nifty 500 daily backtest and saves summary + trades into Neon Postgres."""
+    init_backtest_db()
+    symbols = get_nifty500_symbols()
+    period = f"{test_years + 1}y"  # +1 year warm-up
+
+    if on_progress:
+        on_progress("Downloading NIFTY 50 benchmark...")
+
+    nifty_df = yf.download("^NSEI", period=period, interval="1d", auto_adjust=True, multi_level_index=False, progress=False)
+    nifty_close = nifty_df["Close"].dropna()
+    nifty_ema20 = nifty_close.ewm(span=20, adjust=False).mean()
+    nifty_ema50 = nifty_close.ewm(span=50, adjust=False).mean()
+    del nifty_df
+    gc.collect()
+
+    chunks = [symbols[i : i + BT_CHUNK_SIZE] for i in range(0, len(symbols), BT_CHUNK_SIZE)]
+    all_trades: List[Dict[str, Any]] = []
+
+    for idx, chunk in enumerate(chunks, start=1):
+        if on_progress:
+            on_progress(f"Backtesting batch {idx}/{len(chunks)} ({min(idx * BT_CHUNK_SIZE, len(symbols))}/{len(symbols)} stocks)...")
+        batch = None
+        try:
+            batch = yf.download(tickers=chunk, period=period, interval="1d", auto_adjust=True, group_by="ticker", threads=False, progress=False)
+            if batch is not None and not batch.empty:
+                for sym in chunk:
+                    try:
+                        df_s = _extract_df(batch, sym)
+                        if not df_s.empty:
+                            all_trades.extend(_simulate_stock(sym, df_s, nifty_close, nifty_ema20, nifty_ema50, min_score))
+                        del df_s
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        finally:
+            if batch is not None:
+                del batch
+            gc.collect()
+
+    all_trades.sort(key=lambda t: t["entry_date"])
+    pnls = [t["pnl_pct"] for t in all_trades]
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p <= 0]
+    total = len(pnls)
+    win_rate = round((len(wins) / total) * 100.0, 2) if total else 0.0
+    avg_win = round(sum(wins) / len(wins), 2) if wins else 0.0
+    avg_loss = round(sum(losses) / len(losses), 2) if losses else 0.0
+    expectancy = round(sum(pnls) / total, 2) if total else 0.0
+
+    max_consec = 0
+    curr_consec = 0
+    for p in pnls:
+        if p <= 0:
+            curr_consec += 1
+            max_consec = max(max_consec, curr_consec)
+        else:
+            curr_consec = 0
+
+    run_id = None
+    conn = _get_conn()
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO backtest_runs
+                        (name, universe_count, test_years, min_score, total_trades, win_rate, avg_win, avg_loss, expectancy, max_consec_losses)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id;
+                    """,
+                    (
+                        f"Nifty 500 ({test_years}Y, Score ≥{min_score})",
+                        len(symbols),
+                        test_years,
+                        min_score,
+                        total,
+                        win_rate,
+                        avg_win,
+                        avg_loss,
+                        expectancy,
+                        max_consec,
+                    ),
+                )
+                run_id = cur.fetchone()[0]
+
+                if all_trades:
+                    args = [
+                        (
+                            run_id, t["ticker"], t["entry_date"], t["exit_date"],
+                            t["status"], t["score"], t["entry_price"], t["sl"],
+                            t["t1"], t["exit_price"], t["pnl_pct"], t["signals"],
+                        )
+                        for t in all_trades
+                    ]
+                    cur.executemany(
+                        """
+                        INSERT INTO backtest_trades
+                            (run_id, ticker, entry_date, exit_date, status, score, entry_price, sl, t1, exit_price, pnl_pct, signals)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s);
+                        """,
+                        args,
+                    )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        finally:
+            conn.close()
+
+    return {
+        "run_id": run_id,
+        "total_trades": total,
+        "win_rate": win_rate,
+        "avg_win": avg_win,
+        "avg_loss": avg_loss,
+        "expectancy": expectancy,
+        "max_consec_losses": max_consec,
+    }
+
+
+def get_latest_backtest_report(limit_trades: int = 300) -> Dict[str, Any]:
+    """Fetches the latest backtest run and its trades from Neon Postgres."""
+    conn = _get_conn()
+    if conn is None:
+        return {"has_report": False, "run": None, "trades": []}
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM backtest_runs ORDER BY created_at DESC LIMIT 1;")
+            run_row = cur.fetchone()
+            if not run_row:
+                return {"has_report": False, "run": None, "trades": []}
+
+            run_data = dict(run_row)
+            for k in ("win_rate", "avg_win", "avg_loss", "expectancy"):
+                if run_data.get(k) is not None:
+                    run_data[k] = float(run_data[k])
+            if run_data.get("created_at"):
+                run_data["created_at"] = run_data["created_at"].astimezone(config.IST).strftime("%Y-%m-%d %H:%M IST")
+
+            cur.execute(
+                "SELECT * FROM backtest_trades WHERE run_id = %s ORDER BY entry_date DESC LIMIT %s;",
+                (run_data["id"], limit_trades),
+            )
+            trades = []
+            for r in cur.fetchall():
+                d = dict(r)
+                for k in ("entry_price", "sl", "t1", "exit_price", "pnl_pct"):
+                    if d.get(k) is not None:
+                        d[k] = float(d[k])
+                d["entry_date"] = str(d["entry_date"])
+                d["exit_date"] = str(d["exit_date"])
+                trades.append(d)
+
+            return {"has_report": True, "run": run_data, "trades": trades}
+    except Exception:
+        return {"has_report": False, "run": None, "trades": []}
+    finally:
+        conn.close()

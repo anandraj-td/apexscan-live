@@ -1,6 +1,20 @@
 import journal
 journal.init_db()
 
+import backtest
+backtest.init_backtest_db()
+
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+BACKTEST_STATE: Dict[str, Any] = {"running": False, "progress": "Idle", "last_error": ""}
+BT_LOCK = threading.Lock()
+
+
+def require_admin(request: Request) -> str:
+    email = require_auth(request)
+    if not ADMIN_EMAIL or email != ADMIN_EMAIL:
+        raise HTTPException(status_code=403, detail="Admin access only.")
+    return email
+
 import os
 import secrets
 import threading
@@ -281,6 +295,51 @@ def scan_all_endpoint(
         "matches": len(combined),
         "results": combined,
     }
+
+
+@app.get("/api/me")
+def me_endpoint(user: str = Depends(require_auth)):
+    return {"email": user, "is_admin": bool(ADMIN_EMAIL and user == ADMIN_EMAIL)}
+
+
+@app.post("/api/backtest/run")
+def run_backtest_endpoint(_admin: str = Depends(require_admin)):
+    with BT_LOCK:
+        if BACKTEST_STATE["running"]:
+            return {"started": False, "status": BACKTEST_STATE}
+        BACKTEST_STATE["running"] = True
+        BACKTEST_STATE["progress"] = "Starting Nifty 500 backtest..."
+        BACKTEST_STATE["last_error"] = ""
+
+    def _job():
+        try:
+            def _prog(msg: str):
+                with BT_LOCK:
+                    BACKTEST_STATE["progress"] = msg
+            backtest.run_nifty500_backtest(test_years=3, min_score=config.DEFAULT_MIN_SCORE, on_progress=_prog)
+            with BT_LOCK:
+                BACKTEST_STATE["progress"] = "Complete"
+        except Exception as e:
+            with BT_LOCK:
+                BACKTEST_STATE["last_error"] = str(e)
+                BACKTEST_STATE["progress"] = "Error"
+        finally:
+            with BT_LOCK:
+                BACKTEST_STATE["running"] = False
+
+    threading.Thread(target=_job, daemon=True).start()
+    return {"started": True, "status": BACKTEST_STATE}
+
+
+@app.get("/api/backtest/status")
+def backtest_status_endpoint(_admin: str = Depends(require_admin)):
+    with BT_LOCK:
+        return dict(BACKTEST_STATE)
+
+
+@app.get("/api/backtest/report")
+def backtest_report_endpoint(_admin: str = Depends(require_admin)):
+    return backtest.get_latest_backtest_report()
 
 
 @app.get("/")
