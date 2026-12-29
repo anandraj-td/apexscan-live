@@ -97,30 +97,53 @@ def init_backtest_db() -> bool:
 
 
 def get_nifty500_symbols() -> List[str]:
-    """Fetches official Nifty 500 list from NSE; falls back to EQUITY_L.csv top 500."""
+    """Loads official Nifty 500 list from local repo CSV first; excludes only Series == 'RR'."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+
+    # 1. Primary: Local committed CSV in GitHub repo
+    for fname in ("ind_nifty500list.csv", "MW-NIFTY-500.csv"):
+        local_n500 = os.path.join(base_dir, fname)
+        if os.path.exists(local_n500):
+            try:
+                df = pd.read_csv(local_n500)
+                df.columns = [str(c).strip() for c in df.columns]
+                sym_col = next(
+                    (c for c in df.columns if c.upper() in ("SYMBOL", "TICKER")),
+                    None,
+                )
+                if sym_col:
+                    if "Series" in df.columns:
+                        df = df[df["Series"].astype(str).str.strip().str.upper() != "RR"]
+                    syms = [
+                        f"{str(s).strip().upper()}.NS"
+                        for s in df[sym_col].dropna().tolist()
+                        if str(s).strip()
+                        and not str(s).strip().upper().startswith(("NIFTY", "DUMMY"))
+                    ]
+                    if len(syms) >= 400:
+                        return list(dict.fromkeys(syms))
+            except Exception:
+                pass
+
+    # 2. Fallback: Live NSE archive URL
     url = "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv"
     try:
         r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
         if r.status_code == 200 and "Symbol" in r.text:
             df = pd.read_csv(io.StringIO(r.text))
-            df.columns = [c.strip() for c in df.columns]
-            syms = [f"{str(s).strip()}.NS" for s in df["Symbol"].dropna().tolist() if str(s).strip()]
+            df.columns = [str(c).strip() for c in df.columns]
+            if "Series" in df.columns:
+                df = df[df["Series"].astype(str).str.strip().str.upper() != "RR"]
+            syms = [
+                f"{str(s).strip().upper()}.NS"
+                for s in df["Symbol"].dropna().tolist()
+                if str(s).strip()
+            ]
             if len(syms) >= 400:
-                return syms
+                return list(dict.fromkeys(syms))
     except Exception:
         pass
 
-    local_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "EQUITY_L.csv")
-    if os.path.exists(local_path):
-        try:
-            df = pd.read_csv(local_path)
-            df.columns = [c.strip() for c in df.columns]
-            if "SERIES" in df.columns:
-                df = df[df["SERIES"].astype(str).str.strip() == "EQ"]
-            syms = [f"{str(s).strip()}.NS" for s in df["SYMBOL"].dropna().tolist() if str(s).strip()]
-            return syms[:500]
-        except Exception:
-            pass
     return config.DEFAULT_UNIVERSE
 
 
@@ -172,13 +195,14 @@ def _simulate_stock(
                 i += 1
                 continue
 
-        # 2. Test C: Weekly Trend Alignment check
+        # 2. Weekly Trend Alignment check
         if not bool(wk_uptrend.iloc[i]):
             i += 1
             continue
 
-        # 3. Stage 2 Uptrend check
+        # 3. Minimum price + Stage 2 Uptrend check
         ltp = float(close.iloc[i])
+
         e50 = float(ema50_s.iloc[i])
         e200 = float(ema200_s.iloc[i])
         e50_prev = float(ema50_s.iloc[i - 20])
@@ -207,7 +231,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Test A: Pure 20 EMA Pullback ONLY (excludes Pocket Pivot + Bullish Engulfing)
+        # Pure 20 EMA Pullback ONLY (excludes Pocket Pivot + Bullish Engulfing)
         tags_str = ", ".join(tags)
         if "20 EMA" not in tags_str or "Pocket" in tags_str or "Bullish Engulfing" in tags_str:
             i += 1
@@ -222,7 +246,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 5. Run 2 baseline pivot entry, 2.0 * ATR SL, and chart Target 1
+        # 5. Pivot entry, 2.0 * ATR SL, and chart Target 1
         ref_bar = df.iloc[i]
         entry_above = round(float(ref_bar["High"]) * 1.001, 2)
         sl = round(min(float(ref_bar["Low"]), entry_above - 2.0 * ind["atr14"]), 2)
@@ -379,7 +403,7 @@ def run_nifty500_backtest(
                     RETURNING id;
                     """,
                     (
-                        f"Nifty 500 v10 ({test_years}Y, Pure 20EMA, No Engulfing, Weekly EMA20, {MAX_HOLD_DAYS}D)",
+                        f"Nifty 500 v10 True ({test_years}Y, Pure 20EMA, No Engulfing, Weekly EMA20, {MAX_HOLD_DAYS}D)",
                         len(symbols),
                         test_years,
                         min_score,
