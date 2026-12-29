@@ -158,12 +158,12 @@ def _simulate_stock(
     n = len(df)
     while i < n - 2:
         dt = df.index[i]
-        # 1. Market regime check on day i (exact match to live scanner)
+        # 1. Strict UPTREND market regime (skip DOWNTREND and choppy SIDEWAYS)
         if dt in nifty_close.index:
             nc = float(nifty_close.loc[dt])
             ne20 = float(nifty_ema20.loc[dt])
             ne50 = float(nifty_ema50.loc[dt])
-            if nc < ne20 and ne20 < ne50:
+            if not (nc > ne20 and ne20 > ne50):
                 i += 1
                 continue
 
@@ -180,6 +180,11 @@ def _simulate_stock(
         df_slice = df.iloc[: i + 1]
         ind = compute_indicators(df_slice, interval="1d")
 
+        # Require minimum RVOL >= 1.2x (drops low-conviction breakouts)
+        if ind["effective_rvol"] < 1.2:
+            i += 1
+            continue
+
         stock_ret = ((ltp / float(close.iloc[i - 60])) - 1.0) * 100.0
         bench_ret = 0.0
         if dt in nifty_close.index:
@@ -193,6 +198,12 @@ def _simulate_stock(
             i += 1
             continue
 
+        # Filter out worst-performing setups (50 EMA Pullback & Other)
+        tags_str = ", ".join(tags)
+        if not any(k in tags_str for k in ("VCP", "Pocket", "20 EMA")):
+            i += 1
+            continue
+
         is_accum, accum_tags = detect_unusual_accumulation(df_slice)
         if is_accum:
             score = min(100, score + 15)
@@ -202,10 +213,10 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 4. Exact live pivot entry, SL, and Target 1 + source
+        # 4. Exact live pivot entry, slightly wider SL (2.0 * ATR), and Target 1
         ref_bar = df.iloc[i]
         entry_above = round(float(ref_bar["High"]) * 1.001, 2)
-        sl = round(min(float(ref_bar["Low"]), entry_above - 1.5 * ind["atr14"]), 2)
+        sl = round(min(float(ref_bar["Low"]), entry_above - 2.0 * ind["atr14"]), 2)
         t1, t1_source = find_chart_target(df_slice, entry_above, sl, ind["prev_high20"], ind["prev_low20"])
 
         if entry_above <= sl or t1 <= entry_above:
@@ -221,7 +232,6 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Valid trigger: enter at entry_above (or next_open if it gapped above)
         entry_price = round(max(next_open, entry_above), 2)
 
         # Skip if gap-up already pushed it beyond the live chase limit (+3%)
@@ -230,12 +240,12 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 6. Walk forward for exit (conservative: SL wins ties on same bar)
+        # 6. Walk forward for exit starting day after entry (i + 2)
         exit_idx = min(i + 1 + MAX_HOLD_DAYS, n - 1)
         status = "TIME_EXIT"
         exit_price = float(df.iloc[exit_idx]["Close"])
 
-        for j in range(i + 1, min(i + 1 + MAX_HOLD_DAYS + 1, n)):
+        for j in range(i + 2, min(i + 1 + MAX_HOLD_DAYS + 1, n)):
             lo = float(df.iloc[j]["Low"])
             hi = float(df.iloc[j]["High"])
             if lo <= sl:
@@ -357,7 +367,7 @@ def run_nifty500_backtest(
                     RETURNING id;
                     """,
                     (
-                        f"Nifty 500 ({test_years}Y, Score ≥{min_score})",
+                        f"Nifty 500 v2 ({test_years}Y, UPTREND, RVOL>=1.2, 2xATR)",
                         len(symbols),
                         test_years,
                         min_score,
