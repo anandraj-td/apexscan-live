@@ -19,8 +19,10 @@ from indicators import (
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
-MAX_HOLD_DAYS = 20  # Winning 20D baseline
-BT_CHUNK_SIZE = 50  # 10 parallel batches instead of 20; still safe for Render 512MB RAM
+MAX_HOLD_DAYS = 20          # Winning 20D baseline
+BT_CHUNK_SIZE = 50          # 10 parallel batches; safe for Render 512MB RAM
+MIN_ADX = 25.0              # v11 filter: set to 0.0 to revert to v10
+REQUIRE_STRONG_BULLISH = False  # Set True to also exclude Hammer candles
 
 
 def _get_conn():
@@ -222,6 +224,11 @@ def _simulate_stock(
             i += 1
             continue
 
+        # v11 ADX trend-strength filter
+        if ind["adx"] < MIN_ADX:
+            i += 1
+            continue
+
         stock_ret = ((ltp / float(close.iloc[i - 60])) - 1.0) * 100.0
         bench_ret = 0.0
         if dt in nifty_close.index:
@@ -238,6 +245,10 @@ def _simulate_stock(
         # Pure 20 EMA Pullback ONLY (excludes Pocket Pivot + Bullish Engulfing)
         tags_str = ", ".join(tags)
         if "20 EMA" not in tags_str or "Pocket" in tags_str or "Bullish Engulfing" in tags_str:
+            i += 1
+            continue
+
+        if REQUIRE_STRONG_BULLISH and "Hammer" in tags_str:
             i += 1
             continue
 
@@ -402,6 +413,9 @@ def run_nifty500_backtest(
         else:
             curr_consec = 0
 
+    candle_tag = ", StrongBull" if REQUIRE_STRONG_BULLISH else ""
+    run_label = f"Nifty 500 v11 ({test_years}Y, 20EMA, W-EMA20, ADX>={int(MIN_ADX)}{candle_tag}, {MAX_HOLD_DAYS}D)"
+
     run_id = None
     conn = _get_conn()
     if conn is not None:
@@ -415,7 +429,7 @@ def run_nifty500_backtest(
                     RETURNING id;
                     """,
                     (
-                        f"Nifty 500 v10 True ({test_years}Y, 20EMA, W-EMA20, {MAX_HOLD_DAYS}D)",
+                        run_label,
                         len(symbols),
                         test_years,
                         min_score,
