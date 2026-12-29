@@ -170,7 +170,7 @@ def _simulate_stock(
     ema50_s = close.ewm(span=50, adjust=False).mean()
     ema200_s = close.ewm(span=200, adjust=False).mean()
 
-    i = 252  # 1-year warm-up buffer
+    i = 252
     n = len(df)
     while i < n - 2:
         dt = df.index[i]
@@ -213,7 +213,6 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Focus strictly on proven 20 EMA Pullback setup
         tags_str = ", ".join(tags)
         if "20 EMA" not in tags_str:
             i += 1
@@ -228,7 +227,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 4. Exact live pivot entry + Fib 61.8% SL + Swing High Target 1
+        # 4. Pivot entry + Fib 61.8% SL + Swing High Target 1
         ref_bar = df.iloc[i]
         entry_above = round(float(ref_bar["High"]) * 1.001, 2)
         sl, t1 = _compute_fib_t1_sl(df_slice, lookback=FIB_LOOKBACK)
@@ -248,6 +247,17 @@ def _simulate_stock(
         entry_price = round(max(next_open, entry_above), 2)
         dist_pct = ((entry_price - entry_above) / entry_above) * 100.0
         if dist_pct > 3.0:
+            i += 1
+            continue
+
+        # 5b. Post-fill quality gates: no gap-past-T1, T1 >= 3.5%, Risk <= 8%, R:R >= 1.0
+        if t1 <= entry_price:
+            i += 1
+            continue
+
+        reward_pct = ((t1 - entry_price) / entry_price) * 100.0
+        risk_pct = ((entry_price - sl) / entry_price) * 100.0
+        if reward_pct < 3.5 or risk_pct > 8.0 or reward_pct < (1.0 * risk_pct):
             i += 1
             continue
 
@@ -378,7 +388,7 @@ def run_nifty500_backtest(
                     RETURNING id;
                     """,
                     (
-                        f"Nifty 500 v3 ({test_years}Y, 20EMA, Fib T1/SL)",
+                        f"Nifty 500 v4 ({test_years}Y, 20EMA, Fib T1>=3.5%, Risk<=8%, RR>=1)",
                         len(symbols),
                         test_years,
                         min_score,
