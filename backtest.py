@@ -19,7 +19,7 @@ from indicators import (
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
-MAX_HOLD_DAYS = 20
+MAX_HOLD_DAYS = 60  # Test 60D vs 20D baseline
 BT_CHUNK_SIZE = 25  # Safe for Render 512MB RAM
 
 
@@ -197,9 +197,9 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Focus strictly on proven 20 EMA Pullback setup
+        # Pure 20 EMA Pullback ONLY (excludes Pocket Pivot overlaps)
         tags_str = ", ".join(tags)
-        if "20 EMA" not in tags_str:
+        if "20 EMA" not in tags_str or "Pocket" in tags_str:
             i += 1
             continue
 
@@ -242,9 +242,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 6. Walk forward with Breakeven Ratchet at +1.0R (starting i + 2)
-        active_sl = sl
-        be_trigger = entry_price + (entry_price - sl)
+        # 6. Walk forward for exit (fixed SL & T1, no breakeven ratchet, starting i + 2)
         exit_idx = min(i + 1 + MAX_HOLD_DAYS, n - 1)
         status = "TIME_EXIT"
         exit_price = float(df.iloc[exit_idx]["Close"])
@@ -252,9 +250,9 @@ def _simulate_stock(
         for j in range(i + 2, min(i + 1 + MAX_HOLD_DAYS + 1, n)):
             lo = float(df.iloc[j]["Low"])
             hi = float(df.iloc[j]["High"])
-            if lo <= active_sl:
+            if lo <= sl:
                 status = "SL_HIT"
-                exit_price = active_sl
+                exit_price = sl
                 exit_idx = j
                 break
             if hi >= t1:
@@ -262,8 +260,6 @@ def _simulate_stock(
                 exit_price = t1
                 exit_idx = j
                 break
-            #if active_sl < entry_price and hi >= be_trigger:
-            #   active_sl = entry_price
 
         raw_pnl = ((exit_price - entry_price) / entry_price) * 100.0
         net_pnl = round(raw_pnl - ESTIMATED_ROUNDTRIP_COST_PCT, 2)
@@ -373,7 +369,7 @@ def run_nifty500_backtest(
                     RETURNING id;
                     """,
                     (
-                        f"Nifty 500 v6 ({test_years}Y, 20EMA, 2xATR, BE@1R)",
+                        f"Nifty 500 v8 ({test_years}Y, Pure 20EMA, 2xATR, {MAX_HOLD_DAYS}D)",
                         len(symbols),
                         test_years,
                         min_score,
