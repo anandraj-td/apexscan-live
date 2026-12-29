@@ -391,7 +391,6 @@
                 <span class="badge ${badgeCls}">${s.trend}</span>
               </div>
             </div>
-            <div class="signals">${s.signals.join(' · ')} ${s.score ? '• Score ' + s.score + '/100' : ''}</div>
             ${mbLine}
             <div class="buy-note">⏰ ${s.ltp >= s.entry ? 'Triggered above ' + cur + s.entry + ' — buy near close if volume holds.' : 'Wait to buy above ' + cur + s.entry + ' (best: last 30 min) • SL ' + cur + s.sl + '.'}</div>
             <div class="grid">
@@ -425,13 +424,13 @@
     function applyPriceUpdate(el, key, newVal) {
       if (!el || newVal === undefined || newVal === null) return;
       const oldVal = lastPrices[key];
-      el.textContent = `₹${newVal}`;
+      const formatted = `₹${newVal}`;
+      if (el.textContent !== formatted) {
+        el.textContent = formatted;
+      }
       if (oldVal !== undefined && newVal !== oldVal) {
-        const cls = newVal > oldVal ? 'tick-up' : 'tick-down';
-        el.classList.remove('tick-up', 'tick-down');
-        void el.offsetWidth;
-        el.classList.add(cls);
-        setTimeout(() => el.classList.remove(cls), 700);
+        el.style.color = newVal > oldVal ? '#4ade80' : '#f87171';
+        setTimeout(() => { el.style.color = '#e2e8f0'; }, 800);
       }
       lastPrices[key] = newVal;
     }
@@ -534,7 +533,6 @@
                 <span class="badge long">${s.score}/100</span>
               </div>
             </div>
-            <div class="signals">${s.signals.join(' · ')}</div>
             ${mbLine}
             <div class="buy-note">⏰ ${s.buy_note || ('Wait to buy above ₹' + s.entry)}</div>
             <div class="grid">
@@ -555,7 +553,7 @@
 
     checkAdminAccess();
     startLiveClock();
-    setInterval(refreshLivePrices, 5000);
+    setInterval(refreshLivePrices, 60000);
     loadScan(false);
     loadJournal();
   </script>
