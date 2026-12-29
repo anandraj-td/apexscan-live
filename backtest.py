@@ -20,7 +20,7 @@ from indicators import (
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
 MAX_HOLD_DAYS = 20  # Winning 20D baseline
-BT_CHUNK_SIZE = 25  # Safe for Render 512MB RAM
+BT_CHUNK_SIZE = 50  # 10 parallel batches instead of 20; still safe for Render 512MB RAM
 
 
 def _get_conn():
@@ -40,7 +40,7 @@ def init_backtest_db() -> bool:
                 """
                 CREATE TABLE IF NOT EXISTS backtest_runs (
                     id SERIAL PRIMARY KEY,
-                    name VARCHAR(64) NOT NULL,
+                    name VARCHAR(128) NOT NULL,
                     universe_count INT NOT NULL DEFAULT 0,
                     test_years INT NOT NULL DEFAULT 3,
                     min_score INT NOT NULL DEFAULT 90,
@@ -52,6 +52,8 @@ def init_backtest_db() -> bool:
                     max_consec_losses INT DEFAULT 0,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+
+                ALTER TABLE backtest_runs ALTER COLUMN name TYPE VARCHAR(128);
 
                 CREATE TABLE IF NOT EXISTS backtest_trades (
                     id SERIAL PRIMARY KEY,
@@ -89,8 +91,9 @@ def init_backtest_db() -> bool:
             )
         conn.commit()
         return True
-    except Exception:
+    except Exception as e:
         conn.rollback()
+        print(f"[backtest] init_backtest_db error: {e}", flush=True)
         return False
     finally:
         conn.close()
@@ -122,8 +125,8 @@ def get_nifty500_symbols() -> List[str]:
                     ]
                     if len(syms) >= 400:
                         return list(dict.fromkeys(syms))
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[backtest] Failed reading local {fname}: {e}", flush=True)
 
     # 2. Fallback: Live NSE archive URL
     url = "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv"
@@ -141,8 +144,8 @@ def get_nifty500_symbols() -> List[str]:
             ]
             if len(syms) >= 400:
                 return list(dict.fromkeys(syms))
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[backtest] NSE fallback fetch error: {e}", flush=True)
 
     return config.DEFAULT_UNIVERSE
 
@@ -177,6 +180,11 @@ def _simulate_stock(
     ema50_s = close.ewm(span=50, adjust=False).mean()
     ema200_s = close.ewm(span=200, adjust=False).mean()
 
+    # Exact logic-identical precomputed Nifty UPTREND mask (fillna(True) matches `if dt in nifty_close.index:`)
+    nifty_up_mask = (
+        (nifty_close > nifty_ema20) & (nifty_ema20 > nifty_ema50)
+    ).reindex(df.index).fillna(True)
+
     # Weekly Close > Weekly EMA20 (strictly prior completed week, no look-ahead)
     wk_close = close.resample("W-FRI").last().dropna()
     wk_ema20 = wk_close.ewm(span=20, adjust=False).mean()
@@ -186,23 +194,19 @@ def _simulate_stock(
     n = len(df)
     while i < n - 2:
         dt = df.index[i]
+
         # 1. Strict UPTREND market regime
-        if dt in nifty_close.index:
-            nc = float(nifty_close.loc[dt])
-            ne20 = float(nifty_ema20.loc[dt])
-            ne50 = float(nifty_ema50.loc[dt])
-            if not (nc > ne20 and ne20 > ne50):
-                i += 1
-                continue
+        if not bool(nifty_up_mask.iloc[i]):
+            i += 1
+            continue
 
         # 2. Weekly Trend Alignment check
         if not bool(wk_uptrend.iloc[i]):
             i += 1
             continue
 
-        # 3. Minimum price + Stage 2 Uptrend check
+        # 3. Stage 2 Uptrend check
         ltp = float(close.iloc[i])
-
         e50 = float(ema50_s.iloc[i])
         e200 = float(ema200_s.iloc[i])
         e50_prev = float(ema50_s.iloc[i - 20])
@@ -210,7 +214,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 4. Exact live scanner indicators, RS, and scoring
+        # 4. Exact live scanner indicators, RS, and scoring (full slice = zero EMA/ATR drift)
         df_slice = df.iloc[: i + 1]
         ind = compute_indicators(df_slice, interval="1d")
 
@@ -337,7 +341,7 @@ def run_nifty500_backtest(
     period = f"{test_years + 1}y"
 
     if on_progress:
-        on_progress("Downloading NIFTY 50 benchmark...")
+        on_progress(f"Downloading NIFTY 50 benchmark ({len(symbols)} stocks loaded)...")
 
     nifty_df = yf.download("^NSEI", period=period, interval="1d", auto_adjust=True, multi_level_index=False, progress=False)
     nifty_close = nifty_df["Close"].dropna()
@@ -354,7 +358,15 @@ def run_nifty500_backtest(
             on_progress(f"Backtesting batch {idx}/{len(chunks)} ({min(idx * BT_CHUNK_SIZE, len(symbols))}/{len(symbols)} stocks)...")
         batch = None
         try:
-            batch = yf.download(tickers=chunk, period=period, interval="1d", auto_adjust=True, group_by="ticker", threads=False, progress=False)
+            batch = yf.download(
+                tickers=chunk,
+                period=period,
+                interval="1d",
+                auto_adjust=True,
+                group_by="ticker",
+                threads=True,
+                progress=False,
+            )
             if batch is not None and not batch.empty:
                 for sym in chunk:
                     try:
@@ -364,8 +376,8 @@ def run_nifty500_backtest(
                         del df_s
                     except Exception:
                         continue
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[backtest] Batch {idx}/{len(chunks)} error: {e}", flush=True)
         finally:
             if batch is not None:
                 del batch
@@ -403,7 +415,7 @@ def run_nifty500_backtest(
                     RETURNING id;
                     """,
                     (
-                        f"Nifty 500 v10 True ({test_years}Y, Pure 20EMA, No Engulfing, Weekly EMA20, {MAX_HOLD_DAYS}D)",
+                        f"Nifty 500 v10 True ({test_years}Y, 20EMA, W-EMA20, {MAX_HOLD_DAYS}D)",
                         len(symbols),
                         test_years,
                         min_score,
@@ -438,8 +450,10 @@ def run_nifty500_backtest(
                         args,
                     )
             conn.commit()
-        except Exception:
+            print(f"[backtest] Saved run_id={run_id} ({total} trades, {len(symbols)} stocks)", flush=True)
+        except Exception as e:
             conn.rollback()
+            print(f"[backtest] DB save error: {e}", flush=True)
         finally:
             conn.close()
 
