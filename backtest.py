@@ -1,10 +1,8 @@
 import gc
 import io
 import os
-from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
-import numpy as np
 import pandas as pd
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -22,7 +20,7 @@ from indicators import (
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
 MAX_HOLD_DAYS = 20
-BT_CHUNK_SIZE = 25  # Small chunks to stay safe on Render 512MB RAM
+BT_CHUNK_SIZE = 25  # Safe for Render 512MB RAM
 
 
 def _get_conn():
@@ -32,7 +30,7 @@ def _get_conn():
 
 
 def init_backtest_db() -> bool:
-    """Auto-creates backtest_runs and backtest_trades tables in Neon Postgres."""
+    """Auto-creates/migrates backtest_runs and backtest_trades tables in Neon Postgres."""
     conn = _get_conn()
     if conn is None:
         return False
@@ -59,17 +57,34 @@ def init_backtest_db() -> bool:
                     id SERIAL PRIMARY KEY,
                     run_id INT NOT NULL REFERENCES backtest_runs(id) ON DELETE CASCADE,
                     ticker VARCHAR(32) NOT NULL,
+                    signal_date DATE,
                     entry_date DATE NOT NULL,
                     exit_date DATE NOT NULL,
                     status VARCHAR(16) NOT NULL,
                     score INT NOT NULL,
+                    entry_above NUMERIC(12, 2),
                     entry_price NUMERIC(12, 2) NOT NULL,
                     sl NUMERIC(12, 2) NOT NULL,
                     t1 NUMERIC(12, 2) NOT NULL,
+                    t1_source VARCHAR(32) DEFAULT '',
+                    ema20 NUMERIC(12, 2),
                     exit_price NUMERIC(12, 2) NOT NULL,
                     pnl_pct NUMERIC(8, 2) NOT NULL,
+                    rvol NUMERIC(8, 2),
+                    rsi NUMERIC(6, 2),
+                    adx NUMERIC(6, 2),
+                    rs_diff NUMERIC(8, 2),
                     signals TEXT DEFAULT ''
                 );
+
+                ALTER TABLE backtest_trades ADD COLUMN IF NOT EXISTS signal_date DATE;
+                ALTER TABLE backtest_trades ADD COLUMN IF NOT EXISTS entry_above NUMERIC(12, 2);
+                ALTER TABLE backtest_trades ADD COLUMN IF NOT EXISTS t1_source VARCHAR(32) DEFAULT '';
+                ALTER TABLE backtest_trades ADD COLUMN IF NOT EXISTS ema20 NUMERIC(12, 2);
+                ALTER TABLE backtest_trades ADD COLUMN IF NOT EXISTS rvol NUMERIC(8, 2);
+                ALTER TABLE backtest_trades ADD COLUMN IF NOT EXISTS rsi NUMERIC(6, 2);
+                ALTER TABLE backtest_trades ADD COLUMN IF NOT EXISTS adx NUMERIC(6, 2);
+                ALTER TABLE backtest_trades ADD COLUMN IF NOT EXISTS rs_diff NUMERIC(8, 2);
                 """
             )
         conn.commit()
@@ -143,7 +158,7 @@ def _simulate_stock(
     n = len(df)
     while i < n - 2:
         dt = df.index[i]
-        # Market regime check on day i (no look-ahead)
+        # 1. Market regime check on day i (exact match to live scanner)
         if dt in nifty_close.index:
             nc = float(nifty_close.loc[dt])
             ne20 = float(nifty_ema20.loc[dt])
@@ -152,6 +167,7 @@ def _simulate_stock(
                 i += 1
                 continue
 
+        # 2. Stage 2 Uptrend check
         ltp = float(close.iloc[i])
         e50 = float(ema50_s.iloc[i])
         e200 = float(ema200_s.iloc[i])
@@ -160,10 +176,10 @@ def _simulate_stock(
             i += 1
             continue
 
+        # 3. Exact live scanner indicators, RS, and scoring
         df_slice = df.iloc[: i + 1]
         ind = compute_indicators(df_slice, interval="1d")
 
-        # RS vs Nifty over 60 bars
         stock_ret = ((ltp / float(close.iloc[i - 60])) - 1.0) * 100.0
         bench_ret = 0.0
         if dt in nifty_close.index:
@@ -186,18 +202,35 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Trigger hit: enter on next day open if valid, else skip
-        entry_bar = df.iloc[i + 1]
-        entry_price = round(float(entry_bar["Open"]), 2)
-        ref_low = float(df.iloc[i]["Low"])
-        sl = round(min(ref_low, entry_price - 1.5 * ind["atr14"]), 2)
-        t1, _ = find_chart_target(df_slice, entry_price, sl, ind["prev_high20"], ind["prev_low20"])
+        # 4. Exact live pivot entry, SL, and Target 1 + source
+        ref_bar = df.iloc[i]
+        entry_above = round(float(ref_bar["High"]) * 1.001, 2)
+        sl = round(min(float(ref_bar["Low"]), entry_above - 1.5 * ind["atr14"]), 2)
+        t1, t1_source = find_chart_target(df_slice, entry_above, sl, ind["prev_high20"], ind["prev_low20"])
 
-        if entry_price <= sl or t1 <= entry_price:
+        if entry_above <= sl or t1 <= entry_above:
             i += 1
             continue
 
-        # Walk forward for exit (conservative: SL wins ties on same bar)
+        # 5. Check next day (i + 1) to see if price actually triggers entry_above
+        next_bar = df.iloc[i + 1]
+        next_open = float(next_bar["Open"])
+        next_high = float(next_bar["High"])
+
+        if next_high < entry_above:
+            i += 1
+            continue
+
+        # Valid trigger: enter at entry_above (or next_open if it gapped above)
+        entry_price = round(max(next_open, entry_above), 2)
+
+        # Skip if gap-up already pushed it beyond the live chase limit (+3%)
+        dist_pct = ((entry_price - entry_above) / entry_above) * 100.0
+        if dist_pct > 3.0:
+            i += 1
+            continue
+
+        # 6. Walk forward for exit (conservative: SL wins ties on same bar)
         exit_idx = min(i + 1 + MAX_HOLD_DAYS, n - 1)
         status = "TIME_EXIT"
         exit_price = float(df.iloc[exit_idx]["Close"])
@@ -222,15 +255,23 @@ def _simulate_stock(
         trades.append(
             {
                 "ticker": sym.replace(".NS", ""),
+                "signal_date": df.index[i].date(),
                 "entry_date": df.index[i + 1].date(),
                 "exit_date": df.index[exit_idx].date(),
                 "status": status,
                 "score": int(score),
+                "entry_above": entry_above,
                 "entry_price": entry_price,
                 "sl": sl,
                 "t1": t1,
+                "t1_source": t1_source,
+                "ema20": round(ind["ema20"], 2),
                 "exit_price": round(exit_price, 2),
                 "pnl_pct": net_pnl,
+                "rvol": round(ind["effective_rvol"], 2),
+                "rsi": round(ind["rsi"], 1),
+                "adx": ind["adx"],
+                "rs_diff": rs_diff,
                 "signals": ", ".join(tags)[:250],
             }
         )
@@ -244,7 +285,7 @@ def run_nifty500_backtest(
     min_score: int = config.DEFAULT_MIN_SCORE,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Runs Nifty 500 daily backtest and saves summary + trades into Neon Postgres."""
+    """Runs Nifty 500 daily backtest and saves full indicator snapshot + trades into Neon Postgres."""
     init_backtest_db()
     symbols = get_nifty500_symbols()
     period = f"{test_years + 1}y"  # +1 year warm-up
@@ -333,17 +374,20 @@ def run_nifty500_backtest(
                 if all_trades:
                     args = [
                         (
-                            run_id, t["ticker"], t["entry_date"], t["exit_date"],
-                            t["status"], t["score"], t["entry_price"], t["sl"],
-                            t["t1"], t["exit_price"], t["pnl_pct"], t["signals"],
+                            run_id, t["ticker"], t["signal_date"], t["entry_date"], t["exit_date"],
+                            t["status"], t["score"], t["entry_above"], t["entry_price"],
+                            t["sl"], t["t1"], t["t1_source"], t["ema20"], t["exit_price"],
+                            t["pnl_pct"], t["rvol"], t["rsi"], t["adx"], t["rs_diff"], t["signals"],
                         )
                         for t in all_trades
                     ]
                     cur.executemany(
                         """
                         INSERT INTO backtest_trades
-                            (run_id, ticker, entry_date, exit_date, status, score, entry_price, sl, t1, exit_price, pnl_pct, signals)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s);
+                            (run_id, ticker, signal_date, entry_date, exit_date, status, score,
+                             entry_above, entry_price, sl, t1, t1_source, ema20, exit_price,
+                             pnl_pct, rvol, rsi, adx, rs_diff, signals)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s);
                         """,
                         args,
                     )
@@ -365,7 +409,7 @@ def run_nifty500_backtest(
 
 
 def get_latest_backtest_report(limit_trades: int = 300) -> Dict[str, Any]:
-    """Fetches the latest backtest run and its trades from Neon Postgres."""
+    """Fetches the latest backtest run and its full trade rows from Neon Postgres."""
     conn = _get_conn()
     if conn is None:
         return {"has_report": False, "run": None, "trades": []}
@@ -390,11 +434,12 @@ def get_latest_backtest_report(limit_trades: int = 300) -> Dict[str, Any]:
             trades = []
             for r in cur.fetchall():
                 d = dict(r)
-                for k in ("entry_price", "sl", "t1", "exit_price", "pnl_pct"):
+                for k in ("entry_above", "entry_price", "sl", "t1", "ema20", "exit_price", "pnl_pct", "rvol", "rsi", "adx", "rs_diff"):
                     if d.get(k) is not None:
                         d[k] = float(d[k])
-                d["entry_date"] = str(d["entry_date"])
-                d["exit_date"] = str(d["exit_date"])
+                for dk in ("signal_date", "entry_date", "exit_date"):
+                    if d.get(dk) is not None:
+                        d[dk] = str(d[dk])
                 trades.append(d)
 
             return {"has_report": True, "run": run_data, "trades": trades}

@@ -50,9 +50,9 @@
     .meta { margin-top: 8px; font-size: 11px; color: #94a3b8; display: flex; justify-content: space-between; }
     .loading { text-align: center; padding: 40px 10px; color: #94a3b8; font-size: 14px; }
 
-    /* Performance Log */
+    /* Performance Log & Backtest Report */
     .perf-panel { background: #131b2e; border: 1px solid #1e293b; border-radius: 12px; padding: 14px; margin-top: 18px; }
-    .perf-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+    .perf-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; flex-wrap: wrap; }
     .perf-head h2 { font-size: 15px; font-weight: 700; color: #38bdf8; }
     .perf-refresh { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; padding: 5px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; }
     .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 14px; }
@@ -166,37 +166,54 @@
     </div>
   </section>
 
+  <!-- Nifty 500 Backtest Report Panel (Admin Only) -->
   <section id="backtest-report-panel" class="perf-panel" style="display:none;">
-  <div class="perf-head">
-    <h2>🧪 Nifty 500 Backtest Report</h2>
-    <div style="display:flex;gap:6px;align-items:center;">
-      <span id="bt-status-msg" style="font-size:11px;color:#94a3b8;"></span>
-      <button class="perf-refresh" onclick="loadBacktestReport()">Refresh</button>
-      <button class="perf-refresh" onclick="document.getElementById('backtest-report-panel').style.display='none'">Close</button>
+    <div class="perf-head">
+      <h2>🧪 Nifty 500 Backtest Report</h2>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <span id="bt-status-msg" style="font-size:11px;color:#94a3b8;"></span>
+        <button class="perf-refresh" onclick="loadBacktestReport()">Refresh</button>
+        <button class="perf-refresh" onclick="document.getElementById('backtest-report-panel').style.display='none'">Close</button>
+      </div>
     </div>
-  </div>
-  <div class="kpi-grid">
-    <div class="kpi-box"><div class="kpi-label">Total Trades</div><div id="bt-total" class="kpi-val" style="color:#38bdf8;">0</div></div>
-    <div class="kpi-box"><div class="kpi-label">Win Rate</div><div id="bt-winrate" class="kpi-val" style="color:#4ade80;">0%</div></div>
-    <div class="kpi-box"><div class="kpi-label">Avg Win / Loss</div><div id="bt-avg-wl" class="kpi-val" style="font-size:13px;">+0% / 0%</div></div>
-    <div class="kpi-box"><div class="kpi-label">Expectancy / Max Loss Streak</div><div id="bt-exp" class="kpi-val" style="color:#facc15;font-size:13px;">0% / 0</div></div>
-  </div>
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Ticker</th><th>Entry Date</th><th>Exit Date</th><th>Status</th><th>Score</th><th>Entry</th><th>Exit</th><th>Net P&amp;L %</th>
-        </tr>
-      </thead>
-      <tbody id="bt-trades-body">
-        <tr><td colspan="8" class="empty-row">No backtest run yet.</td></tr>
-      </tbody>
-    </table>
-  </div>
-</section>
+
+    <div class="kpi-grid">
+      <div class="kpi-box"><div class="kpi-label">Total Trades</div><div id="bt-total" class="kpi-val" style="color:#38bdf8;">0</div></div>
+      <div class="kpi-box"><div class="kpi-label">Win Rate</div><div id="bt-winrate" class="kpi-val" style="color:#4ade80;">0%</div></div>
+      <div class="kpi-box"><div class="kpi-label">Avg Win / Loss</div><div id="bt-avg-wl" class="kpi-val" style="font-size:13px;">+0% / 0%</div></div>
+      <div class="kpi-box"><div class="kpi-label">Expectancy / Max Loss Streak</div><div id="bt-exp" class="kpi-val" style="color:#facc15;font-size:13px;">0% / 0</div></div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Ticker</th>
+            <th>Signal Date</th>
+            <th>Entry Date</th>
+            <th>Entry Above</th>
+            <th>Entry At</th>
+            <th>SL</th>
+            <th>T1 (Source)</th>
+            <th>20 EMA</th>
+            <th>Exit Date</th>
+            <th>Exit At</th>
+            <th>Status</th>
+            <th>Score</th>
+            <th>Net P&amp;L %</th>
+            <th>RVOL / RSI / ADX / RS</th>
+            <th>Signals</th>
+          </tr>
+        </thead>
+        <tbody id="bt-trades-body">
+          <tr><td colspan="15" class="empty-row">No backtest run yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
 
   <script>
-    let pollTimer = null, activeTickers = [], lastPrices = {}, quoteInFlight = false;
+    let pollTimer = null, btPollTimer = null, activeTickers = [], lastPrices = {}, quoteInFlight = false;
 
     async function logout() {
       await fetch('/api/logout', { method: 'POST' });
@@ -209,6 +226,79 @@
         return true;
       }
       return false;
+    }
+
+    async function checkAdminAccess() {
+      try {
+        const res = await fetch('/api/me');
+        if (!res.ok) return;
+        const me = await res.json();
+        if (me.is_admin) {
+          document.getElementById('btn-backtest').style.display = 'inline-block';
+        }
+      } catch (e) {}
+    }
+
+    async function triggerBacktest() {
+      const panel = document.getElementById('backtest-report-panel');
+      const msg = document.getElementById('bt-status-msg');
+      panel.style.display = 'block';
+      msg.textContent = 'Starting...';
+      const res = await fetch('/api/backtest/run', { method: 'POST' });
+      if (handleAuthFail(res)) return;
+      if (!res.ok) { msg.textContent = 'Unauthorized'; return; }
+      pollBacktestStatus();
+    }
+
+    async function pollBacktestStatus() {
+      if (btPollTimer) clearTimeout(btPollTimer);
+      const res = await fetch('/api/backtest/status');
+      if (handleAuthFail(res)) return;
+      if (!res.ok) return;
+      const st = await res.json();
+      document.getElementById('bt-status-msg').textContent = st.progress || '';
+      if (st.running) {
+        btPollTimer = setTimeout(pollBacktestStatus, 4000);
+      } else {
+        loadBacktestReport();
+      }
+    }
+
+    async function loadBacktestReport() {
+      const res = await fetch('/api/backtest/report');
+      if (handleAuthFail(res)) return;
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data.has_report) return;
+      const r = data.run;
+      document.getElementById('bt-total').textContent = r.total_trades;
+      document.getElementById('bt-winrate').textContent = `${r.win_rate}%`;
+      document.getElementById('bt-avg-wl').textContent = `+${r.avg_win}% / ${r.avg_loss}%`;
+      document.getElementById('bt-exp').textContent = `${r.expectancy >= 0 ? '+' : ''}${r.expectancy}% / ${r.max_consec_losses}`;
+
+      const body = document.getElementById('bt-trades-body');
+      body.innerHTML = data.trades.map(t => {
+        const bCls = t.status === 'T1_HIT' ? 'long' : (t.status === 'SL_HIT' ? 'short' : 'neutral');
+        const col = t.pnl_pct >= 0 ? '#4ade80' : '#f87171';
+        const rsStr = t.rs_diff !== null && t.rs_diff !== undefined ? `${t.rs_diff >= 0 ? '+' : ''}${t.rs_diff}%` : '-';
+        return `<tr>
+          <td style="font-weight:700;color:#fff;">${t.ticker}</td>
+          <td>${t.signal_date || '-'}</td>
+          <td>${t.entry_date}</td>
+          <td>${t.entry_above != null ? '₹' + t.entry_above : '-'}</td>
+          <td style="font-weight:600;color:#e2e8f0;">₹${t.entry_price}</td>
+          <td style="color:#f87171;">₹${t.sl}</td>
+          <td style="color:#4ade80;">₹${t.t1} <span style="font-size:10px;color:#94a3b8;">(${t.t1_source || '-'})</span></td>
+          <td style="color:#38bdf8;">${t.ema20 != null ? '₹' + t.ema20 : '-'}</td>
+          <td>${t.exit_date}</td>
+          <td>₹${t.exit_price}</td>
+          <td><span class="badge ${bCls}">${t.status}</span></td>
+          <td>${t.score}</td>
+          <td style="font-weight:700;color:${col};">${t.pnl_pct >= 0 ? '+' : ''}${t.pnl_pct}%</td>
+          <td style="font-size:11px;color:#94a3b8;">${t.rvol ?? '-'}x / ${t.rsi ?? '-'} / ${t.adx ?? '-'} / ${rsStr}</td>
+          <td style="font-size:11px;color:#38bdf8;max-width:220px;white-space:normal;">${t.signals || ''}</td>
+        </tr>`;
+      }).join('');
     }
 
     async function loadJournal() {
@@ -463,70 +553,7 @@
       }
     }
 
-
-    let btPollTimer = null;
-
-async function checkAdminAccess() {
-  try {
-    const res = await fetch('/api/me');
-    if (!res.ok) return;
-    const me = await res.json();
-    if (me.is_admin) {
-      document.getElementById('btn-backtest').style.display = 'inline-block';
-    }
-  } catch (e) {}
-}
-
-async function triggerBacktest() {
-  const panel = document.getElementById('backtest-report-panel');
-  const msg = document.getElementById('bt-status-msg');
-  panel.style.display = 'block';
-  msg.textContent = 'Starting...';
-  const res = await fetch('/api/backtest/run', { method: 'POST' });
-  if (!res.ok) { msg.textContent = 'Unauthorized'; return; }
-  pollBacktestStatus();
-}
-
-async function pollBacktestStatus() {
-  if (btPollTimer) clearTimeout(btPollTimer);
-  const res = await fetch('/api/backtest/status');
-  if (!res.ok) return;
-  const st = await res.json();
-  document.getElementById('bt-status-msg').textContent = st.progress || '';
-  if (st.running) {
-    btPollTimer = setTimeout(pollBacktestStatus, 4000);
-  } else {
-    loadBacktestReport();
-  }
-}
-
-async function loadBacktestReport() {
-  const res = await fetch('/api/backtest/report');
-  if (!res.ok) return;
-  const data = await res.json();
-  if (!data.has_report) return;
-  const r = data.run;
-  document.getElementById('bt-total').textContent = r.total_trades;
-  document.getElementById('bt-winrate').textContent = `${r.win_rate}%`;
-  document.getElementById('bt-avg-wl').textContent = `+${r.avg_win}% / ${r.avg_loss}%`;
-  document.getElementById('bt-exp').textContent = `${r.expectancy >= 0 ? '+' : ''}${r.expectancy}% / ${r.max_consec_losses}`;
-
-  const body = document.getElementById('bt-trades-body');
-  body.innerHTML = data.trades.map(t => {
-    const bCls = t.status === 'T1_HIT' ? 'long' : (t.status === 'SL_HIT' ? 'short' : 'neutral');
-    const col = t.pnl_pct >= 0 ? '#4ade80' : '#f87171';
-    return `<tr>
-      <td style="font-weight:700;color:#fff;">${t.ticker}</td>
-      <td>${t.entry_date}</td><td>${t.exit_date}</td>
-      <td><span class="badge ${bCls}">${t.status}</span></td>
-      <td>${t.score}</td><td>₹${t.entry_price}</td><td>₹${t.exit_price}</td>
-      <td style="font-weight:700;color:${col};">${t.pnl_pct >= 0 ? '+' : ''}${t.pnl_pct}%</td>
-    </tr>`;
-  }).join('');
-}
-
-checkAdminAccess();
-
+    checkAdminAccess();
     startLiveClock();
     setInterval(refreshLivePrices, 5000);
     loadScan(false);
