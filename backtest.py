@@ -298,6 +298,13 @@ def _simulate_stock(
             i += 1
             continue
 
+        # Fix 1 (safe 0.90 cushion): skips dead-volume bars before heavy compute_indicators
+        vol_i = float(vols[i])
+        va_i = vavg20[i]
+        if pd.notna(va_i) and va_i > 0 and (vol_i / float(va_i)) < 0.90:
+            i += 1
+            continue
+
         df_slice = df.iloc[: i + 1]
         ind = compute_indicators(df_slice, interval="1d")
 
