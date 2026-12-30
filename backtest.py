@@ -1,6 +1,8 @@
 import gc
 import io
 import os
+import pickle
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
@@ -19,7 +21,7 @@ from indicators import (
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
-MAX_HOLD_DAYS = 30          # Give climbers room while adaptive exits cut faders early
+MAX_HOLD_DAYS = 30          # run_id=19 setting (30D outperformed 60D adaptive)
 BT_CHUNK_SIZE = 50          # 10 parallel batches; safe for Render 512MB RAM
 MIN_ADX = 25.0              # v11 filter: set to 0.0 to revert to v10
 REQUIRE_STRONG_BULLISH = False
@@ -33,6 +35,10 @@ CAP_T1_RR = None            # Keep uncapped (proven better than 2R cap in run_id
 SL_MODE = "EMA50_CLOSE"
 CATASTROPHE_SL_PCT = 0.12   # 12% hard safety stop for closing-basis modes
 ADAPTIVE_EXIT = True        # 3-Pillar Adaptive Exit System (set False for static EMA50_CLOSE + hard T1)
+
+# Fix 2: Local disk cache (zero logic impact; avoids re-downloading 500 stocks on repeat runs)
+CACHE_DIR = "/tmp"
+CACHE_TTL_HOURS = 12
 
 
 def _get_conn():
@@ -174,6 +180,68 @@ def _extract_df(batch: pd.DataFrame, sym: str) -> pd.DataFrame:
     return batch.dropna().copy()
 
 
+def _load_or_download_stocks(
+    symbols: List[str],
+    period: str,
+    on_progress: Optional[Callable[[str], None]] = None,
+) -> Dict[str, pd.DataFrame]:
+    """Fix 2: Caches downloaded OHLCV data in /tmp for CACHE_TTL_HOURS to skip repeat Yahoo calls."""
+    cache_path = os.path.join(CACHE_DIR, f"nifty500_bt_cache_{period}.pkl")
+    if os.path.exists(cache_path):
+        age_hrs = (time.time() - os.path.getmtime(cache_path)) / 3600.0
+        if age_hrs < CACHE_TTL_HOURS:
+            try:
+                if on_progress:
+                    on_progress(f"Loading cached market data ({age_hrs:.1f}h old)...")
+                with open(cache_path, "rb") as f:
+                    cached = pickle.load(f)
+                if isinstance(cached, dict) and len(cached) >= 100:
+                    return cached
+            except Exception as e:
+                print(f"[backtest] Cache read error (re-downloading): {e}", flush=True)
+
+    data: Dict[str, pd.DataFrame] = {}
+    chunks = [symbols[i : i + BT_CHUNK_SIZE] for i in range(0, len(symbols), BT_CHUNK_SIZE)]
+    for idx, chunk in enumerate(chunks, start=1):
+        if on_progress:
+            on_progress(f"Downloading batch {idx}/{len(chunks)} ({min(idx * BT_CHUNK_SIZE, len(symbols))}/{len(symbols)} stocks)...")
+        batch = None
+        try:
+            batch = yf.download(
+                tickers=chunk,
+                period=period,
+                interval="1d",
+                auto_adjust=True,
+                group_by="ticker",
+                threads=True,
+                progress=False,
+            )
+            if batch is not None and not batch.empty:
+                for sym in chunk:
+                    try:
+                        df_s = _extract_df(batch, sym)
+                        if not df_s.empty:
+                            data[sym] = df_s
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[backtest] Batch {idx}/{len(chunks)} download error: {e}", flush=True)
+        finally:
+            if batch is not None:
+                del batch
+            gc.collect()
+
+    if data:
+        try:
+            with open(cache_path, "wb") as f:
+                pickle.dump(data, f)
+            print(f"[backtest] Cached {len(data)} stocks to {cache_path}", flush=True)
+        except Exception as e:
+            print(f"[backtest] Cache write error: {e}", flush=True)
+
+    return data
+
+
 def _simulate_stock(
     sym: str,
     df: pd.DataFrame,
@@ -191,6 +259,15 @@ def _simulate_stock(
     ema50_s = close.ewm(span=50, adjust=False).mean()
     ema200_s = close.ewm(span=200, adjust=False).mean()
     vol_avg20_s = df["Volume"].rolling(20).mean()
+
+    # Fix 3: Pre-extract NumPy arrays once per stock for fast exit-loop indexing
+    lows = df["Low"].to_numpy()
+    highs = df["High"].to_numpy()
+    closes = close.to_numpy()
+    vols = df["Volume"].to_numpy()
+    vavg20 = vol_avg20_s.to_numpy()
+    ema20_arr = ema20_s.to_numpy()
+    ema50_arr = ema50_s.to_numpy()
 
     nifty_up_mask = (
         (nifty_close > nifty_ema20) & (nifty_ema20 > nifty_ema50)
@@ -213,10 +290,10 @@ def _simulate_stock(
             i += 1
             continue
 
-        ltp = float(close.iloc[i])
-        e50 = float(ema50_s.iloc[i])
+        ltp = float(closes[i])
+        e50 = float(ema50_arr[i])
         e200 = float(ema200_s.iloc[i])
-        e50_prev = float(ema50_s.iloc[i - 20])
+        e50_prev = float(ema50_arr[i - 20])
         if not ((ltp > e50) and (e50 > e200) and (e50 > e50_prev)):
             i += 1
             continue
@@ -232,7 +309,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        stock_ret = ((ltp / float(close.iloc[i - 60])) - 1.0) * 100.0
+        stock_ret = ((ltp / float(closes[i - 60])) - 1.0) * 100.0
         bench_ret = 0.0
         if dt in nifty_close.index:
             idx_pos = nifty_close.index.get_loc(dt)
@@ -308,15 +385,15 @@ def _simulate_stock(
             continue
 
         # Initial 1R unit (volatility-normalized to this stock's structure)
-        ema50_entry = float(ema50_s.iloc[i])
+        ema50_entry = float(ema50_arr[i])
         risk_per_share = max(entry_price - ema50_entry, 2.0 * float(ind["atr14"]))
         if risk_per_share <= 0:
             risk_per_share = entry_price * 0.05
 
-        # 7. Walk forward candle-by-candle (3-Pillar Adaptive Exit)
+        # 7. Walk forward candle-by-candle (3-Pillar Adaptive Exit, using NumPy arrays)
         exit_idx = min(i + 1 + MAX_HOLD_DAYS, n - 1)
         status = "TIME_EXIT"
-        exit_price = float(df.iloc[exit_idx]["Close"])
+        exit_price = float(closes[exit_idx])
 
         max_r_seen = 0.0
         runner_mode = False
@@ -325,14 +402,15 @@ def _simulate_stock(
         runner_floor = t1
 
         for j in range(i + 2, min(i + 1 + MAX_HOLD_DAYS + 1, n)):
-            lo = float(df.iloc[j]["Low"])
-            hi = float(df.iloc[j]["High"])
-            cl = float(df.iloc[j]["Close"])
-            vol_j = float(df.iloc[j]["Volume"])
-            vavg_j = float(vol_avg20_s.iloc[j]) if pd.notna(vol_avg20_s.iloc[j]) and vol_avg20_s.iloc[j] > 0 else vol_j
+            lo = float(lows[j])
+            hi = float(highs[j])
+            cl = float(closes[j])
+            vol_j = float(vols[j])
+            va_j = vavg20[j]
+            vavg_j = float(va_j) if pd.notna(va_j) and va_j > 0 else vol_j
             rvol_j = vol_j / vavg_j if vavg_j > 0 else 1.0
-            e20_j = float(ema20_s.iloc[j])
-            e50_j = float(ema50_s.iloc[j])
+            e20_j = float(ema20_arr[j])
+            e50_j = float(ema50_arr[j])
 
             # Hard safety / catastrophe stop
             if lo <= sl:
@@ -416,7 +494,7 @@ def _simulate_stock(
                 "score": int(score),
                 "entry_above": entry_above,
                 "entry_price": entry_price,
-                "sl": round(float(ema20_s.iloc[i]) if SL_MODE == "EMA20_CLOSE" else (float(ema50_s.iloc[i]) if SL_MODE == "EMA50_CLOSE" else sl), 2),
+                "sl": round(float(ema20_arr[i]) if SL_MODE == "EMA20_CLOSE" else (float(ema50_arr[i]) if SL_MODE == "EMA50_CLOSE" else sl), 2),
                 "t1": t1,
                 "t1_source": t1_source,
                 "ema20": round(ind["ema20"], 2),
@@ -454,38 +532,21 @@ def run_nifty500_backtest(
     del nifty_df
     gc.collect()
 
-    chunks = [symbols[i : i + BT_CHUNK_SIZE] for i in range(0, len(symbols), BT_CHUNK_SIZE)]
-    all_trades: List[Dict[str, Any]] = []
+    # Fix 2: Load OHLCV from /tmp cache or download once
+    stock_data = _load_or_download_stocks(symbols, period, on_progress=on_progress)
 
-    for idx, chunk in enumerate(chunks, start=1):
-        if on_progress:
-            on_progress(f"Backtesting batch {idx}/{len(chunks)} ({min(idx * BT_CHUNK_SIZE, len(symbols))}/{len(symbols)} stocks)...")
-        batch = None
+    all_trades: List[Dict[str, Any]] = []
+    total_loaded = len(stock_data)
+    for idx, (sym, df_s) in enumerate(stock_data.items(), start=1):
+        if on_progress and (idx % 25 == 0 or idx == total_loaded):
+            on_progress(f"Simulating {idx}/{total_loaded} stocks...")
         try:
-            batch = yf.download(
-                tickers=chunk,
-                period=period,
-                interval="1d",
-                auto_adjust=True,
-                group_by="ticker",
-                threads=True,
-                progress=False,
-            )
-            if batch is not None and not batch.empty:
-                for sym in chunk:
-                    try:
-                        df_s = _extract_df(batch, sym)
-                        if not df_s.empty:
-                            all_trades.extend(_simulate_stock(sym, df_s, nifty_close, nifty_ema20, nifty_ema50, min_score))
-                        del df_s
-                    except Exception:
-                        continue
-        except Exception as e:
-            print(f"[backtest] Batch {idx}/{len(chunks)} error: {e}", flush=True)
-        finally:
-            if batch is not None:
-                del batch
-            gc.collect()
+            all_trades.extend(_simulate_stock(sym, df_s, nifty_close, nifty_ema20, nifty_ema50, min_score))
+        except Exception:
+            continue
+
+    del stock_data
+    gc.collect()
 
     all_trades.sort(key=lambda t: t["entry_date"])
     pnls = [t["pnl_pct"] for t in all_trades]
