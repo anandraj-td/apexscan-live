@@ -31,7 +31,7 @@ CAP_T1_RR = None            # Keep uncapped (proven better than 2R cap in run_id
 # "EMA50_CLOSE" = exit on daily Close < EMA50 (with -12% catastrophe hard stop)
 # "SWING_LOW"   = hard intraday SL at prev_low20 * 0.99
 # "ATR"         = original v11 baseline: min(ref_bar Low, entry_above - 2.0 * ATR14)
-SL_MODE = "EMA20_CLOSE"
+SL_MODE = "EMA50_CLOSE"
 CATASTROPHE_SL_PCT = 0.12   # 12% hard safety stop for closing-basis modes
 
 
