@@ -242,6 +242,79 @@ def _load_or_download_stocks(
 
     return data
 
+def compute_engine3_compression(df: pd.DataFrame, i: int, rs_slope: float, nifty_up: bool) -> dict:
+    """
+    NEXUS Engine 3 — Compression Intelligence (direction-neutral score + separate bias).
+    Uses only bars up to index i (no look-ahead).
+    """
+    if i < 120:
+        return {"comp_score": 0.0, "bias_score": 0.0, "bias": "NEUTRAL"}
+
+    sub = df.iloc[i - 120 : i + 1]
+    close = sub["Close"].to_numpy(dtype=float)
+    high = sub["High"].to_numpy(dtype=float)
+    low = sub["Low"].to_numpy(dtype=float)
+    vol = sub["Volume"].to_numpy(dtype=float)
+
+    # 1) ATR(14) percentile in prior 100 sessions (25%)
+    prev_c = np.roll(close, 1)
+    prev_c[0] = close[0]
+    tr = np.maximum(high - low, np.maximum(np.abs(high - prev_c), np.abs(low - prev_c)))
+    atr14_s = pd.Series(tr).ewm(alpha=1 / 14, adjust=False).mean().to_numpy()
+    atr_win = atr14_s[-101:-1]  # prior 100 sessions
+    atrp = float(np.mean(atr_win <= atr14_s[-1])) if len(atr_win) == 100 else 0.5
+    s_atrp = np.clip((1.0 - atrp) * 100.0, 0.0, 100.0)
+
+    # 2) BBW(20, 2) percentile in prior 100 sessions (25%)
+    c_s = pd.Series(close)
+    mid = c_s.rolling(20).mean()
+    std = c_s.rolling(20).std()
+    bbw_s = ((2.0 * 2.0 * std) / mid.replace(0, np.nan)).to_numpy()
+    bbw_cur = bbw_s[-1]
+    bbw_win = bbw_s[-101:-1]
+    valid_bbw = bbw_win[~np.isnan(bbw_win)]
+    bbwp = float(np.mean(valid_bbw <= bbw_cur)) if (not np.isnan(bbw_cur) and len(valid_bbw) >= 50) else 0.5
+    s_bbwp = np.clip((1.0 - bbwp) * 100.0, 0.0, 100.0)
+
+    # 3) Range Contraction: (HH10 - LL10) / (HH60 - LL60) (25%)
+    hh10, ll10 = float(np.max(high[-10:])), float(np.min(low[-10:]))
+    hh60, ll60 = float(np.max(high[-60:])), float(np.min(low[-60:]))
+    rng60 = max(hh60 - ll60, 1e-6)
+    rc = (hh10 - ll10) / rng60
+    s_rc = float(np.clip((1.0 - rc) / 0.70, 0.0, 1.0) * 100.0)
+
+    # 4) Volume Dry-Up: MedianVol(5) / MedianVol(20) (15%)
+    mv5 = float(np.median(vol[-5:]))
+    mv20 = float(np.median(vol[-20:]))
+    vd = (mv5 / mv20) if mv20 > 0 else 1.0
+    s_vd = float(np.clip((1.20 - vd) / 0.70, 0.0, 1.0) * 100.0)
+
+    # 5) Improving Relative Strength (10%)
+    s_rs = float(np.clip((rs_slope + 2.0) / 8.0, 0.0, 1.0) * 100.0)
+
+    comp_score = round(0.25 * s_atrp + 0.25 * s_bbwp + 0.25 * s_rc + 0.15 * s_vd + 0.10 * s_rs, 1)
+
+    # --- Separate Directional Bias (-100 to +100) ---
+    range_loc = (close[-1] - ll60) / rng60  # 0 = bottom, 1 = top
+    ll20 = float(np.min(low[-20:-10]))
+    hh20 = float(np.max(high[-20:-10]))
+    struct = 1.0 if (ll10 > ll20 and hh10 >= hh20) else (-1.0 if (hh10 < hh20 and ll10 <= ll20) else 0.0)
+    mkt = 1.0 if nifty_up else -1.0
+
+    bias_score = round(
+        np.clip(
+            35.0 * np.tanh(rs_slope / 5.0)
+            + 25.0 * (2.0 * range_loc - 1.0)
+            + 25.0 * struct
+            + 15.0 * mkt,
+            -100.0,
+            100.0,
+        ),
+        1,
+    )
+    bias = "BULLISH" if bias_score >= 25 else ("BEARISH" if bias_score <= -25 else "NEUTRAL")
+
+    return {"comp_score": comp_score, "bias_score": bias_score, "bias": bias}
 
 def _simulate_stock(
     sym: str,
@@ -493,6 +566,12 @@ def _simulate_stock(
         raw_pnl = ((exit_price - entry_price) / entry_price) * 100.0
         net_pnl = round(raw_pnl - ESTIMATED_ROUNDTRIP_COST_PCT, 2)
 
+        # NEXUS Engine 3 (shadow-log first: no trade filtering yet)
+        rs_prev10 = ((float(closes[i - 10]) / float(closes[i - 70])) - 1.0) * 100.0 if i >= 70 else 0.0
+        rs_slope = rs_diff - rs_prev10
+        e3 = compute_engine3_compression(df, i, rs_slope, bool(nifty_up_arr[i]))
+        signals_str = f"{', '.join(tags)}, E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f})"
+
         trades.append(
             {
                 "ticker": sym.replace(".NS", ""),
@@ -513,7 +592,7 @@ def _simulate_stock(
                 "rsi": round(ind["rsi"], 1),
                 "adx": ind["adx"],
                 "rs_diff": rs_diff,
-                "signals": ", ".join(tags)[:250],
+                "signals": signals_str[:250],
             }
         )
         i = exit_idx + 1
