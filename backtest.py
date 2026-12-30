@@ -378,11 +378,11 @@ def _simulate_stock(
                     exit_price = cl
                     exit_idx = j
                     break
-                if be_armed and cl < entry_price:
-                    status = "BE_EXIT"
-                    exit_price = cl
-                    exit_idx = j
-                    break
+              #  if be_armed and cl < entry_price:
+              #      status = "BE_EXIT"
+              #      exit_price = cl
+              #      exit_idx = j
+              #      break
             else:
                 # Original static target hit
                 if hi >= t1:
