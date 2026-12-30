@@ -1,4 +1,3 @@
-
 import gc
 import io
 import os
@@ -20,19 +19,20 @@ from indicators import (
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
-MAX_HOLD_DAYS = 40          # Winning 20D baseline
+MAX_HOLD_DAYS = 60          # Give climbers room while adaptive exits cut faders early
 BT_CHUNK_SIZE = 50          # 10 parallel batches; safe for Render 512MB RAM
 MIN_ADX = 25.0              # v11 filter: set to 0.0 to revert to v10
 REQUIRE_STRONG_BULLISH = False
 CAP_T1_RR = None            # Keep uncapped (proven better than 2R cap in run_id=13)
 
-# v13 Chart-First Stop-Loss Mode:
+# v14 Chart-First Stop-Loss & Adaptive Exit Mode:
 # "EMA20_CLOSE" = exit on daily Close < EMA20 (with -12% catastrophe hard stop)
 # "EMA50_CLOSE" = exit on daily Close < EMA50 (with -12% catastrophe hard stop)
 # "SWING_LOW"   = hard intraday SL at prev_low20 * 0.99
 # "ATR"         = original v11 baseline: min(ref_bar Low, entry_above - 2.0 * ATR14)
 SL_MODE = "EMA50_CLOSE"
 CATASTROPHE_SL_PCT = 0.12   # 12% hard safety stop for closing-basis modes
+ADAPTIVE_EXIT = True        # 3-Pillar Adaptive Exit System (set False for static EMA50_CLOSE + hard T1)
 
 
 def _get_conn():
@@ -190,6 +190,7 @@ def _simulate_stock(
     ema20_s = close.ewm(span=20, adjust=False).mean()
     ema50_s = close.ewm(span=50, adjust=False).mean()
     ema200_s = close.ewm(span=200, adjust=False).mean()
+    vol_avg20_s = df["Volume"].rolling(20).mean()
 
     nifty_up_mask = (
         (nifty_close > nifty_ema20) & (nifty_ema20 > nifty_ema50)
@@ -306,37 +307,97 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 7. Walk forward for exit
+        # Initial 1R unit (volatility-normalized to this stock's structure)
+        ema50_entry = float(ema50_s.iloc[i])
+        risk_per_share = max(entry_price - ema50_entry, 2.0 * float(ind["atr14"]))
+        if risk_per_share <= 0:
+            risk_per_share = entry_price * 0.05
+
+        # 7. Walk forward candle-by-candle (3-Pillar Adaptive Exit)
         exit_idx = min(i + 1 + MAX_HOLD_DAYS, n - 1)
         status = "TIME_EXIT"
         exit_price = float(df.iloc[exit_idx]["Close"])
+
+        max_r_seen = 0.0
+        runner_mode = False
+        be_armed = False
+        trail_ema20_armed = False
+        runner_floor = t1
 
         for j in range(i + 2, min(i + 1 + MAX_HOLD_DAYS + 1, n)):
             lo = float(df.iloc[j]["Low"])
             hi = float(df.iloc[j]["High"])
             cl = float(df.iloc[j]["Close"])
+            vol_j = float(df.iloc[j]["Volume"])
+            vavg_j = float(vol_avg20_s.iloc[j]) if pd.notna(vol_avg20_s.iloc[j]) and vol_avg20_s.iloc[j] > 0 else vol_j
+            rvol_j = vol_j / vavg_j if vavg_j > 0 else 1.0
+            e20_j = float(ema20_s.iloc[j])
+            e50_j = float(ema50_s.iloc[j])
 
-            # Hard safety / intraday stop
+            # Hard safety / catastrophe stop
             if lo <= sl:
                 status = "SL_HIT"
                 exit_price = sl
                 exit_idx = j
                 break
 
-            # Target hit
-            if hi >= t1:
-                status = "T1_HIT"
-                exit_price = t1
-                exit_idx = j
-                break
+            # Track peak R-multiple seen since entry
+            curr_r = (hi - entry_price) / risk_per_share
+            if curr_r > max_r_seen:
+                max_r_seen = curr_r
 
-            # Closing-basis EMA stop
-            if SL_MODE == "EMA20_CLOSE" and cl < float(ema20_s.iloc[j]):
+            if ADAPTIVE_EXIT:
+                if max_r_seen >= 1.0:
+                    be_armed = True
+                if max_r_seen >= 1.5:
+                    trail_ema20_armed = True
+
+                # Pillar 3: Target 1 milestone -> Runner Mode if momentum is strong
+                if not runner_mode and hi >= t1:
+                    if rvol_j >= 1.2 and cl >= e20_j:
+                        runner_mode = True
+                        runner_floor = t1
+                    else:
+                        status = "T1_HIT"
+                        exit_price = t1
+                        exit_idx = j
+                        break
+
+                # If already in Runner Mode past T1
+                if runner_mode:
+                    if cl < e20_j or cl < runner_floor:
+                        status = "T1_RUNNER"
+                        exit_price = max(cl, runner_floor) if lo <= runner_floor else cl
+                        exit_idx = j
+                        break
+                    continue
+
+                # Pillar 2: Closing-basis promoted trailing stops
+                if trail_ema20_armed and cl < e20_j:
+                    status = "TRAIL_EMA20"
+                    exit_price = cl
+                    exit_idx = j
+                    break
+                if be_armed and cl < entry_price:
+                    status = "BE_EXIT"
+                    exit_price = cl
+                    exit_idx = j
+                    break
+            else:
+                # Original static target hit
+                if hi >= t1:
+                    status = "T1_HIT"
+                    exit_price = t1
+                    exit_idx = j
+                    break
+
+            # Base structural closing-basis EMA stop
+            if SL_MODE == "EMA20_CLOSE" and cl < e20_j:
                 status = "SL_HIT"
                 exit_price = cl
                 exit_idx = j
                 break
-            elif SL_MODE == "EMA50_CLOSE" and cl < float(ema50_s.iloc[j]):
+            elif SL_MODE == "EMA50_CLOSE" and cl < e50_j:
                 status = "SL_HIT"
                 exit_price = cl
                 exit_idx = j
@@ -445,7 +506,8 @@ def run_nifty500_backtest(
         else:
             curr_consec = 0
 
-    run_label = f"Nifty 500 v13 ({test_years}Y, 20EMA, W-EMA20, ADX>={int(MIN_ADX)}, SL={SL_MODE}, {MAX_HOLD_DAYS}D)"
+    exit_tag = "ADAPT3" if ADAPTIVE_EXIT else "STATIC"
+    run_label = f"Nifty 500 v14 ({test_years}Y, 20EMA, W-EMA20, ADX>={int(MIN_ADX)}, SL={SL_MODE}, {exit_tag}, {MAX_HOLD_DAYS}D)"
 
     run_id = None
     conn = _get_conn()
