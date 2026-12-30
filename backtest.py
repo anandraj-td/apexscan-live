@@ -10,6 +10,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 import requests
 import yfinance as yf
+import numpy as np
 
 import config
 from indicators import (
@@ -259,6 +260,7 @@ def _simulate_stock(
     ema50_s = close.ewm(span=50, adjust=False).mean()
     ema200_s = close.ewm(span=200, adjust=False).mean()
     vol_avg20_s = df["Volume"].rolling(20).mean()
+    rvol_arr = (df["Volume"] / vol_avg20_s.replace(0, np.nan)).to_numpy()
 
     # Fix 3: Pre-extract NumPy arrays once per stock for fast exit-loop indexing
     lows = df["Low"].to_numpy()
@@ -298,10 +300,10 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Fix 1 (safe 0.90 cushion): skips dead-volume bars before heavy compute_indicators
-        vol_i = float(vols[i])
-        va_i = vavg20[i]
-        if pd.notna(va_i) and va_i > 0 and (vol_i / float(va_i)) < 0.90:
+        # Fix 1 (exact parity): matches indicators.py effective_rvol = max(rvol_live, rvol_prev)
+        r_live = float(rvol_arr[i]) if pd.notna(rvol_arr[i]) else 1.0
+        r_prev = float(rvol_arr[i - 1]) if pd.notna(rvol_arr[i - 1]) else 1.0
+        if max(r_live, r_prev) < 1.2:
             i += 1
             continue
 
