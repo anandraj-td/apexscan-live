@@ -28,6 +28,7 @@ def require_admin(request: Request) -> str:
         raise HTTPException(status_code=403, detail="Admin access only.")
     return email
 
+
 # Disable auto-generated /docs, /redoc, /openapi.json so routes aren't exposed publicly
 app = FastAPI(
     title="Arovik AR Terminal",
@@ -44,6 +45,10 @@ COOKIE_NAME = "ar_session"
 # Single active session per email: { "xyd@gmail.com": "secure_random_token" }
 ACTIVE_SESSIONS: Dict[str, str] = {}
 SESSION_LOCK = threading.Lock()
+
+# In-memory LTP cache for open journal positions (never saved to DB)
+JOURNAL_LTP_CACHE: Dict[str, Any] = {"timestamp": 0.0, "prices": {}}
+JOURNAL_LTP_TTL = 900  # 15 minutes
 
 SCAN_CACHE: Dict[str, Dict[str, Any]] = {}
 SCAN_STATUS: Dict[str, Dict[str, Any]] = {
@@ -255,7 +260,42 @@ def check_ticker_endpoint(
 
 @app.get("/api/journal")
 def journal_endpoint(_user: str = Depends(require_auth)):
-    return journal.get_journal_summary()
+    data = journal.get_journal_summary()
+    open_trades = data.get("open_trades") or []
+
+    if open_trades:
+        tickers = list({str(t.get("ticker", "")).strip().upper() for t in open_trades if t.get("ticker")})
+        now = time.time()
+        prices = JOURNAL_LTP_CACHE["prices"]
+
+        # Refresh if cache is older than 15 minutes or a new open ticker is missing
+        if (now - JOURNAL_LTP_CACHE["timestamp"] >= JOURNAL_LTP_TTL) or any(sym not in prices for sym in tickers):
+            try:
+                q_data = scanner.fetch_live_quotes(tickers)
+                q_map = q_data.get("quotes", {}) if isinstance(q_data, dict) else {}
+                new_prices = {}
+                for sym in tickers:
+                    val = q_map.get(sym, {}).get("ltp")
+                    if val is not None:
+                        new_prices[sym] = round(float(val), 2)
+                if new_prices:
+                    JOURNAL_LTP_CACHE["prices"] = new_prices
+                    JOURNAL_LTP_CACHE["timestamp"] = now
+                    prices = new_prices
+            except Exception:
+                pass
+
+        for t in open_trades:
+            sym = str(t.get("ticker", "")).strip().upper()
+            ltp = prices.get(sym)
+            entry = float(t.get("entry") or 0)
+            t["ltp"] = ltp
+            if ltp is not None and entry > 0:
+                t["unrealized_pct"] = round(((ltp - entry) / entry) * 100.0, 2)
+            else:
+                t["unrealized_pct"] = 0.0
+
+    return data
 
 
 @app.get("/api/scan-all")

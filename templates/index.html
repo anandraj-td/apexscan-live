@@ -134,13 +134,15 @@
             <th>TF</th>
             <th>Score</th>
             <th>Entry</th>
+            <th>LTP</th>
+            <th>Unrealized (+/-)</th>
             <th>SL</th>
             <th>Target</th>
             <th>Opened</th>
           </tr>
         </thead>
         <tbody id="j-open-body">
-          <tr><td colspan="7" class="empty-row">No open signals yet.</td></tr>
+          <tr><td colspan="9" class="empty-row">No open signals yet.</td></tr>
         </tbody>
       </table>
     </div>
@@ -227,7 +229,7 @@
       }
       return false;
     }
-
+/*
     async function checkAdminAccess() {
       try {
         const res = await fetch('/api/me');
@@ -238,6 +240,23 @@
         }
       } catch (e) {}
     }
+*/
+    async function checkAdminAccess() {
+      try {
+        const res = await fetch('/api/me');
+        if (!res.ok) return;
+        const me = await res.json();
+        if (me.is_admin) {
+          document.getElementById('btn-backtest').style.display = 'inline-block';
+          document.getElementById('backtest-report-panel').style.display = 'block';
+          loadBacktestReport();
+          pollBacktestStatus();
+        }
+      } catch (e) {}
+    }
+
+
+
 
     async function triggerBacktest() {
       const panel = document.getElementById('backtest-report-panel');
@@ -317,19 +336,34 @@
 
         const openBody = document.getElementById('j-open-body');
         if (!data.open_trades || data.open_trades.length === 0) {
-          openBody.innerHTML = '<tr><td colspan="7" class="empty-row">No open signals yet.</td></tr>';
+          openBody.innerHTML = '<tr><td colspan="9" class="empty-row">No open signals yet.</td></tr>';
         } else {
-          openBody.innerHTML = data.open_trades.map(t => `
-            <tr>
-              <td style="font-weight:700;color:#fff;">${t.ticker}</td>
-              <td>${t.timeframe}</td>
-              <td style="color:#4ade80;font-weight:600;">${t.score}</td>
-              <td>₹${t.entry}</td>
-              <td style="color:#f87171;">₹${t.sl}</td>
-              <td style="color:#4ade80;">₹${t.t1}</td>
-              <td style="color:#94a3b8;font-size:11px;">${t.opened_at || ''}</td>
-            </tr>
-          `).join('');
+          openBody.innerHTML = data.open_trades.map(t => {
+            const ltpStr = (t.ltp !== null && t.ltp !== undefined) ? `₹${t.ltp}` : '-';
+            const uPct = Number(t.unrealized_pct || 0);
+            let uCol = '#e2e8f0'; // default for 0
+            let uText = '0.00%';
+            if (uPct > 0) {
+              uCol = '#4ade80';   // green
+              uText = `+${uPct.toFixed(2)}%`;
+            } else if (uPct < 0) {
+              uCol = '#f87171';   // red
+              uText = `${uPct.toFixed(2)}%`;
+            }
+            return `
+              <tr>
+                <td style="font-weight:700;color:#fff;">${t.ticker}</td>
+                <td>${t.timeframe}</td>
+                <td style="color:#4ade80;font-weight:600;">${t.score}</td>
+                <td>₹${t.entry}</td>
+                <td style="color:#e2e8f0;">${ltpStr}</td>
+                <td style="font-weight:700;color:${uCol};">${uText}</td>
+                <td style="color:#f87171;">₹${t.sl}</td>
+                <td style="color:#4ade80;">₹${t.t1}</td>
+                <td style="color:#94a3b8;font-size:11px;">${t.opened_at || ''}</td>
+              </tr>
+            `;
+          }).join('');
         }
 
         const closedBody = document.getElementById('j-closed-body');
@@ -554,6 +588,7 @@
     checkAdminAccess();
     startLiveClock();
     setInterval(refreshLivePrices, 60000);
+    setInterval(loadJournal, 15 * 60 * 1000);
     // loadScan(false);
     loadJournal();
   </script>
