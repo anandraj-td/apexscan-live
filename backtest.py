@@ -1,3 +1,4 @@
+
 import gc
 import io
 import os
@@ -23,6 +24,7 @@ MAX_HOLD_DAYS = 20          # Winning 20D baseline
 BT_CHUNK_SIZE = 50          # 10 parallel batches; safe for Render 512MB RAM
 MIN_ADX = 25.0              # v11 filter: set to 0.0 to revert to v10
 REQUIRE_STRONG_BULLISH = False  # Set True to also exclude Hammer candles
+CAP_T1_RR = 2.0             # v12 filter: caps T1 at entry_above + 2.0 * risk; set to None for uncapped v11
 
 
 def _get_conn():
@@ -261,7 +263,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 5. Pivot entry, 2.0 * ATR SL, and chart Target 1
+        # 5. Pivot entry, 2.0 * ATR SL, and chart Target 1 (capped at 1:2 R:R)
         ref_bar = df.iloc[i]
         entry_above = round(float(ref_bar["High"]) * 1.001, 2)
         sl = round(min(float(ref_bar["Low"]), entry_above - 2.0 * ind["atr14"]), 2)
@@ -270,6 +272,12 @@ def _simulate_stock(
         if entry_above <= sl or t1 <= entry_above:
             i += 1
             continue
+
+        if CAP_T1_RR is not None:
+            rr_cap_t1 = round(entry_above + CAP_T1_RR * (entry_above - sl), 2)
+            if t1 > rr_cap_t1:
+                t1 = rr_cap_t1
+                t1_source = f"1:{int(CAP_T1_RR)} R:R Cap"
 
         # 6. Next day pivot trigger + 3% chase limit
         next_bar = df.iloc[i + 1]
@@ -414,7 +422,8 @@ def run_nifty500_backtest(
             curr_consec = 0
 
     candle_tag = ", StrongBull" if REQUIRE_STRONG_BULLISH else ""
-    run_label = f"Nifty 500 v11 ({test_years}Y, 20EMA, W-EMA20, ADX>={int(MIN_ADX)}{candle_tag}, {MAX_HOLD_DAYS}D)"
+    rr_tag = f", T1<=1:{int(CAP_T1_RR)}R" if CAP_T1_RR is not None else ""
+    run_label = f"Nifty 500 v12 ({test_years}Y, 20EMA, W-EMA20, ADX>={int(MIN_ADX)}{candle_tag}{rr_tag}, {MAX_HOLD_DAYS}D)"
 
     run_id = None
     conn = _get_conn()
