@@ -19,7 +19,7 @@ from indicators import (
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
-MAX_HOLD_DAYS = 60          # Give climbers room while adaptive exits cut faders early
+MAX_HOLD_DAYS = 30          # Give climbers room while adaptive exits cut faders early
 BT_CHUNK_SIZE = 50          # 10 parallel batches; safe for Render 512MB RAM
 MIN_ADX = 25.0              # v11 filter: set to 0.0 to revert to v10
 REQUIRE_STRONG_BULLISH = False
