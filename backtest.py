@@ -23,8 +23,16 @@ ESTIMATED_ROUNDTRIP_COST_PCT = 0.30
 MAX_HOLD_DAYS = 20          # Winning 20D baseline
 BT_CHUNK_SIZE = 50          # 10 parallel batches; safe for Render 512MB RAM
 MIN_ADX = 25.0              # v11 filter: set to 0.0 to revert to v10
-REQUIRE_STRONG_BULLISH = False  # Set True to also exclude Hammer candles
-CAP_T1_RR = 2.0             # v12 filter: caps T1 at entry_above + 2.0 * risk; set to None for uncapped v11
+REQUIRE_STRONG_BULLISH = False
+CAP_T1_RR = None            # Keep uncapped (proven better than 2R cap in run_id=13)
+
+# v13 Chart-First Stop-Loss Mode:
+# "EMA20_CLOSE" = exit on daily Close < EMA20 (with -12% catastrophe hard stop)
+# "EMA50_CLOSE" = exit on daily Close < EMA50 (with -12% catastrophe hard stop)
+# "SWING_LOW"   = hard intraday SL at prev_low20 * 0.99
+# "ATR"         = original v11 baseline: min(ref_bar Low, entry_above - 2.0 * ATR14)
+SL_MODE = "EMA20_CLOSE"
+CATASTROPHE_SL_PCT = 0.12   # 12% hard safety stop for closing-basis modes
 
 
 def _get_conn():
@@ -107,7 +115,6 @@ def get_nifty500_symbols() -> List[str]:
     """Loads official Nifty 500 list from local repo CSV first; excludes only Series == 'RR'."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
 
-    # 1. Primary: Local committed CSV in GitHub repo
     for fname in ("ind_nifty500list.csv", "MW-NIFTY-500.csv"):
         local_n500 = os.path.join(base_dir, fname)
         if os.path.exists(local_n500):
@@ -132,7 +139,6 @@ def get_nifty500_symbols() -> List[str]:
             except Exception as e:
                 print(f"[backtest] Failed reading local {fname}: {e}", flush=True)
 
-    # 2. Fallback: Live NSE archive URL
     url = "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv"
     try:
         r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
@@ -181,35 +187,31 @@ def _simulate_stock(
         return trades
 
     close = df["Close"]
+    ema20_s = close.ewm(span=20, adjust=False).mean()
     ema50_s = close.ewm(span=50, adjust=False).mean()
     ema200_s = close.ewm(span=200, adjust=False).mean()
 
-    # Exact logic-identical precomputed Nifty UPTREND mask (fillna(True) matches `if dt in nifty_close.index:`)
     nifty_up_mask = (
         (nifty_close > nifty_ema20) & (nifty_ema20 > nifty_ema50)
     ).reindex(df.index).fillna(True)
 
-    # Weekly Close > Weekly EMA20 (strictly prior completed week, no look-ahead)
     wk_close = close.resample("W-FRI").last().dropna()
     wk_ema20 = wk_close.ewm(span=20, adjust=False).mean()
     wk_uptrend = (wk_close > wk_ema20).shift(1).reindex(df.index, method="ffill").fillna(False)
 
-    i = 252  # 1-year warm-up buffer
+    i = 252
     n = len(df)
     while i < n - 2:
         dt = df.index[i]
 
-        # 1. Strict UPTREND market regime
         if not bool(nifty_up_mask.iloc[i]):
             i += 1
             continue
 
-        # 2. Weekly Trend Alignment check
         if not bool(wk_uptrend.iloc[i]):
             i += 1
             continue
 
-        # 3. Stage 2 Uptrend check
         ltp = float(close.iloc[i])
         e50 = float(ema50_s.iloc[i])
         e200 = float(ema200_s.iloc[i])
@@ -218,7 +220,6 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 4. Exact live scanner indicators, RS, and scoring (full slice = zero EMA/ATR drift)
         df_slice = df.iloc[: i + 1]
         ind = compute_indicators(df_slice, interval="1d")
 
@@ -226,7 +227,6 @@ def _simulate_stock(
             i += 1
             continue
 
-        # v11 ADX trend-strength filter
         if ind["adx"] < MIN_ADX:
             i += 1
             continue
@@ -244,7 +244,6 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Pure 20 EMA Pullback ONLY (excludes Pocket Pivot + Bullish Engulfing)
         tags_str = ", ".join(tags)
         if "20 EMA" not in tags_str or "Pocket" in tags_str or "Bullish Engulfing" in tags_str:
             i += 1
@@ -263,18 +262,27 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 5. Pivot entry, 2.0 * ATR SL, and chart Target 1 (capped at 1:2 R:R)
+        # 5. Pivot entry, Chart-First SL, and Uncapped Chart Target 1
         ref_bar = df.iloc[i]
         entry_above = round(float(ref_bar["High"]) * 1.001, 2)
-        sl = round(min(float(ref_bar["Low"]), entry_above - 2.0 * ind["atr14"]), 2)
-        t1, t1_source = find_chart_target(df_slice, entry_above, sl, ind["prev_high20"], ind["prev_low20"])
+        atr_sl = round(min(float(ref_bar["Low"]), entry_above - 2.0 * ind["atr14"]), 2)
+
+        if SL_MODE == "SWING_LOW":
+            sl = round(float(ind["prev_low20"]) * 0.99, 2)
+        elif SL_MODE in ("EMA20_CLOSE", "EMA50_CLOSE"):
+            sl = round(entry_above * (1.0 - CATASTROPHE_SL_PCT), 2)
+        else:
+            sl = atr_sl
+
+        # Use atr_sl for target calculation so T1 stays 100% identical to v11 (isolating SL only)
+        t1, t1_source = find_chart_target(df_slice, entry_above, atr_sl, ind["prev_high20"], ind["prev_low20"])
 
         if entry_above <= sl or t1 <= entry_above:
             i += 1
             continue
 
         if CAP_T1_RR is not None:
-            rr_cap_t1 = round(entry_above + CAP_T1_RR * (entry_above - sl), 2)
+            rr_cap_t1 = round(entry_above + CAP_T1_RR * (entry_above - atr_sl), 2)
             if t1 > rr_cap_t1:
                 t1 = rr_cap_t1
                 t1_source = f"1:{int(CAP_T1_RR)} R:R Cap"
@@ -294,12 +302,11 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Skip gap-up fills already past Target 1
         if t1 <= entry_price:
             i += 1
             continue
 
-        # 7. Walk forward for exit (fixed SL & T1, no breakeven ratchet, starting i + 2)
+        # 7. Walk forward for exit
         exit_idx = min(i + 1 + MAX_HOLD_DAYS, n - 1)
         status = "TIME_EXIT"
         exit_price = float(df.iloc[exit_idx]["Close"])
@@ -307,14 +314,31 @@ def _simulate_stock(
         for j in range(i + 2, min(i + 1 + MAX_HOLD_DAYS + 1, n)):
             lo = float(df.iloc[j]["Low"])
             hi = float(df.iloc[j]["High"])
+            cl = float(df.iloc[j]["Close"])
+
+            # Hard safety / intraday stop
             if lo <= sl:
                 status = "SL_HIT"
                 exit_price = sl
                 exit_idx = j
                 break
+
+            # Target hit
             if hi >= t1:
                 status = "T1_HIT"
                 exit_price = t1
+                exit_idx = j
+                break
+
+            # Closing-basis EMA stop
+            if SL_MODE == "EMA20_CLOSE" and cl < float(ema20_s.iloc[j]):
+                status = "SL_HIT"
+                exit_price = cl
+                exit_idx = j
+                break
+            elif SL_MODE == "EMA50_CLOSE" and cl < float(ema50_s.iloc[j]):
+                status = "SL_HIT"
+                exit_price = cl
                 exit_idx = j
                 break
 
@@ -331,7 +355,7 @@ def _simulate_stock(
                 "score": int(score),
                 "entry_above": entry_above,
                 "entry_price": entry_price,
-                "sl": sl,
+                "sl": round(float(ema20_s.iloc[i]) if SL_MODE == "EMA20_CLOSE" else (float(ema50_s.iloc[i]) if SL_MODE == "EMA50_CLOSE" else sl), 2),
                 "t1": t1,
                 "t1_source": t1_source,
                 "ema20": round(ind["ema20"], 2),
@@ -421,9 +445,7 @@ def run_nifty500_backtest(
         else:
             curr_consec = 0
 
-    candle_tag = ", StrongBull" if REQUIRE_STRONG_BULLISH else ""
-    rr_tag = f", T1<=1:{int(CAP_T1_RR)}R" if CAP_T1_RR is not None else ""
-    run_label = f"Nifty 500 v12 ({test_years}Y, 20EMA, W-EMA20, ADX>={int(MIN_ADX)}{candle_tag}{rr_tag}, {MAX_HOLD_DAYS}D)"
+    run_label = f"Nifty 500 v13 ({test_years}Y, 20EMA, W-EMA20, ADX>={int(MIN_ADX)}, SL={SL_MODE}, {MAX_HOLD_DAYS}D)"
 
     run_id = None
     conn = _get_conn()
