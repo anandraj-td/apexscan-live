@@ -569,7 +569,7 @@ def _simulate_stock(
         # NEXUS Engine 3 (shadow-log first: no trade filtering yet)
         rs_prev10 = ((float(closes[i - 10]) / float(closes[i - 70])) - 1.0) * 100.0 if i >= 70 else 0.0
         rs_slope = rs_diff - rs_prev10
-        e3 = compute_engine3_compression(df, i, rs_slope, bool(nifty_up_arr[i]))
+        e3 = compute_engine3_compression(df, i, rs_slope, bool(nifty_up_mask.iloc[i]))
         signals_str = f"{', '.join(tags)}, E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f})"
 
         trades.append(
