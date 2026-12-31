@@ -316,6 +316,84 @@ def compute_engine3_compression(df: pd.DataFrame, i: int, rs_slope: float, nifty
 
     return {"comp_score": comp_score, "bias_score": bias_score, "bias": bias}
 
+def compute_nexus2_sweep(
+    df: pd.DataFrame,
+    i: int,
+    atr14: float,
+    rvol_live: float,
+    pivot_l: int = 3,
+    pivot_r: int = 3,
+    lookback: int = 60,
+) -> dict:
+    """
+    NEXUS #2 — Liquidity Sweep & Failed Breakdown / Breakout Detection.
+    Uses only pivots confirmed at least `pivot_r` bars prior to bar `i` (zero look-ahead).
+    Separates (1) sweep detected and (2) reclaim confirmed.
+    """
+    if i < lookback + pivot_l + pivot_r + 5 or atr14 <= 0:
+        return {"state": "NONE", "dir": "NONE", "depth": 0.0, "reclaim": 0.0}
+
+    opens = df["Open"].to_numpy(dtype=float)
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+
+    # Only inspect confirmed pivots strictly completed before bar i (p <= i - pivot_r - 1)
+    start_p = max(pivot_l, i - lookback)
+    end_p = i - pivot_r - 1
+
+    last_swing_low = None
+    last_swing_high = None
+    for p in range(end_p, start_p - 1, -1):
+        if last_swing_low is None:
+            win_l = lows[p - pivot_l : p + pivot_r + 1]
+            if lows[p] <= np.min(win_l):
+                last_swing_low = float(lows[p])
+        if last_swing_high is None:
+            win_h = highs[p - pivot_l : p + pivot_r + 1]
+            if highs[p] >= np.max(win_h):
+                last_swing_high = float(highs[p])
+        if last_swing_low is not None and last_swing_high is not None:
+            break
+
+    def _bar_sweep(idx: int):
+        o, h, l, c = opens[idx], highs[idx], lows[idx], closes[idx]
+        rng = max(h - l, 1e-6)
+        lower_wick = (min(o, c) - l) / rng
+        upper_wick = (h - max(o, c)) / rng
+
+        # Downside sweep (bullish failed breakdown)
+        if last_swing_low is not None and l < last_swing_low and c > last_swing_low:
+            depth = (last_swing_low - l) / atr14
+            reclaim = (c - last_swing_low) / atr14
+            if depth >= 0.05 and lower_wick >= 0.35:
+                return ("DOWN", round(depth, 2), round(reclaim, 2))
+
+        # Upside sweep (bearish failed breakout)
+        if last_swing_high is not None and h > last_swing_high and c < last_swing_high:
+            depth = (h - last_swing_high) / atr14
+            reclaim = (last_swing_high - c) / atr14
+            if depth >= 0.05 and upper_wick >= 0.35:
+                return ("UP", round(depth, 2), round(reclaim, 2))
+
+        return (None, 0.0, 0.0)
+
+    # Check Stage 2 (reclaim confirmed: sweep on i-1 or i-2, still holding on bar i)
+    for lag in (1, 2):
+        prev_idx = i - lag
+        s_dir, s_depth, s_rec = _bar_sweep(prev_idx)
+        if s_dir == "DOWN" and last_swing_low is not None and closes[i] > last_swing_low:
+            return {"state": "RECLAIM_CONF", "dir": "DOWN", "depth": s_depth, "reclaim": s_rec}
+        if s_dir == "UP" and last_swing_high is not None and closes[i] < last_swing_high:
+            return {"state": "RECLAIM_CONF", "dir": "UP", "depth": s_depth, "reclaim": s_rec}
+
+    # Check Stage 1 (sweep detected on signal bar i with elevated volume)
+    s_dir, s_depth, s_rec = _bar_sweep(i)
+    if s_dir is not None and rvol_live >= 1.2:
+        return {"state": "SWEEP_DET", "dir": s_dir, "depth": s_depth, "reclaim": s_rec}
+
+    return {"state": "NONE", "dir": "NONE", "depth": 0.0, "reclaim": 0.0}
+
 def _simulate_stock(
     sym: str,
     df: pd.DataFrame,
@@ -576,6 +654,15 @@ def _simulate_stock(
         rs_slope = rs_diff - rs_prev10
         e3 = compute_engine3_compression(df, i, rs_slope, bool(nifty_up_mask.iloc[i]))
         signals_str = f"{', '.join(tags)}, E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f})"
+
+        # NEXUS #2 (shadow-log first: no trade filtering yet)
+        n2 = compute_nexus2_sweep(df, i, float(ind["atr14"]), float(ind["effective_rvol"]))
+        n2_tag = (
+            f"N2_{n2['dir']}_{n2['state']} (d={n2['depth']}, r={n2['reclaim']})"
+            if n2["state"] != "NONE"
+            else "N2_NONE"
+        )
+        signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n2_tag}, {', '.join(tags)}"
 
         trades.append(
             {
