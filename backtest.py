@@ -203,6 +203,40 @@ def get_sector_mapping() -> Dict[str, str]:
     return {}
 
 
+def load_delivery_map(min_date: str) -> Dict[str, pd.Series]:
+    """Loads nse_delivery_daily from Neon Postgres in a single query."""
+    conn = _get_conn()
+    if conn is None:
+        return {}
+    try:
+        df = pd.read_sql(
+            """
+            SELECT trade_date, ticker, deliv_pct
+            FROM nse_delivery_daily
+            WHERE trade_date >= %s
+            ORDER BY ticker, trade_date;
+            """,
+            conn,
+            params=(min_date,),
+        )
+        if df.empty:
+            return {}
+        df["trade_date"] = pd.to_datetime(df["trade_date"])
+        df["deliv_pct"] = pd.to_numeric(df["deliv_pct"], errors="coerce")
+        df = df.dropna(subset=["deliv_pct"])
+
+        out: Dict[str, pd.Series] = {}
+        for ticker, grp in df.groupby("ticker"):
+            out[f"{ticker}.NS"] = grp.set_index("trade_date")["deliv_pct"]
+        print(f"[backtest] Loaded delivery series for {len(out)} stocks", flush=True)
+        return out
+    except Exception as e:
+        print(f"[backtest] load_delivery_map error: {e}", flush=True)
+        return {}
+    finally:
+        conn.close()
+
+
 def _extract_df(batch: pd.DataFrame, sym: str) -> pd.DataFrame:
     if batch is None or batch.empty:
         return pd.DataFrame()
@@ -376,7 +410,6 @@ def compute_nexus2_sweep(
     lows = df["Low"].to_numpy(dtype=float)
     closes = df["Close"].to_numpy(dtype=float)
 
-    # Only inspect confirmed pivots strictly completed before bar i (p <= i - pivot_r - 1)
     start_p = max(pivot_l, i - lookback)
     end_p = i - pivot_r - 1
 
@@ -400,14 +433,12 @@ def compute_nexus2_sweep(
         lower_wick = (min(o, c) - l) / rng
         upper_wick = (h - max(o, c)) / rng
 
-        # Downside sweep (bullish failed breakdown)
         if last_swing_low is not None and l < last_swing_low and c > last_swing_low:
             depth = (last_swing_low - l) / atr14
             reclaim = (c - last_swing_low) / atr14
             if depth >= 0.05 and lower_wick >= 0.35:
                 return ("DOWN", round(depth, 2), round(reclaim, 2))
 
-        # Upside sweep (bearish failed breakout)
         if last_swing_high is not None and h > last_swing_high and c < last_swing_high:
             depth = (h - last_swing_high) / atr14
             reclaim = (last_swing_high - c) / atr14
@@ -416,7 +447,6 @@ def compute_nexus2_sweep(
 
         return (None, 0.0, 0.0)
 
-    # Check Stage 2 (reclaim confirmed: sweep on i-1 or i-2, still holding on bar i)
     for lag in (1, 2):
         prev_idx = i - lag
         s_dir, s_depth, s_rec = _bar_sweep(prev_idx)
@@ -425,7 +455,6 @@ def compute_nexus2_sweep(
         if s_dir == "UP" and last_swing_high is not None and closes[i] < last_swing_high:
             return {"state": "RECLAIM_CONF", "dir": "UP", "depth": s_depth, "reclaim": s_rec}
 
-    # Check Stage 1 (sweep detected on signal bar i with elevated volume)
     s_dir, s_depth, s_rec = _bar_sweep(i)
     if s_dir is not None and rvol_live >= 1.2:
         return {"state": "SWEEP_DET", "dir": s_dir, "depth": s_depth, "reclaim": s_rec}
@@ -433,11 +462,16 @@ def compute_nexus2_sweep(
     return {"state": "NONE", "dir": "NONE", "depth": 0.0, "reclaim": 0.0}
 
 
-def compute_nexus4_part_abs(df: pd.DataFrame, i: int, atr14: float) -> dict:
+def compute_nexus4_part_abs(
+    df: pd.DataFrame,
+    i: int,
+    atr14: float,
+    deliv_series: Optional[pd.Series] = None,
+) -> dict:
     """
     NEXUS #4 — Participation Intelligence (Engine 1) + Absorption Intelligence (Engine 2).
     Uses only bars up to index i (prior windows strictly exclude bar i for baselines).
-    Note: DeliveryQty/Delivery% is not provided by yfinance and is excluded explicitly.
+    Includes optional NSE Delivery% + 60-session robust Z-score as supporting evidence.
     """
     if i < 65 or atr14 <= 0:
         return {
@@ -449,6 +483,8 @@ def compute_nexus4_part_abs(df: pd.DataFrame, i: int, atr14: float) -> dict:
             "pers": 0,
             "da": 0.0,
             "rec": 0.5,
+            "deliv_pct": None,
+            "dz": None,
         }
 
     eps = 1e-6
@@ -513,6 +549,17 @@ def compute_nexus4_part_abs(df: pd.DataFrame, i: int, atr14: float) -> dict:
     da = round(rvol_m / (dp + 0.05), 2)
     rec = round((c - l) / (h - l + eps), 2)
 
+    # Optional NSE Delivery% + 60-session robust Z-score (supporting evidence only)
+    deliv_pct = None
+    dz = None
+    if deliv_series is not None and not deliv_series.empty:
+        d_aligned = deliv_series.reindex(df.index[: i + 1]).dropna()
+        dt_i = df.index[i]
+        if dt_i in d_aligned.index and len(d_aligned) >= 21:
+            deliv_pct = round(float(d_aligned.loc[dt_i]), 1)
+            hist_vals = d_aligned.loc[d_aligned.index < dt_i].tail(60).to_numpy(dtype=float)
+            dz = round(_robust_z(deliv_pct, hist_vals), 2)
+
     return {
         "rvol_m": round(rvol_m, 2),
         "zv": zv,
@@ -522,6 +569,8 @@ def compute_nexus4_part_abs(df: pd.DataFrame, i: int, atr14: float) -> dict:
         "pers": pers,
         "da": da,
         "rec": rec,
+        "deliv_pct": deliv_pct,
+        "dz": dz,
     }
 
 
@@ -537,7 +586,6 @@ def precompute_nexus3_rlr(
     sector_map = get_sector_mapping()
     unique_idx_tickers = sorted(set(SECTOR_INDEX_MAP.values()))
 
-    # Download sector indices with consistent auto_adjust=True
     sector_closes: Dict[str, pd.Series] = {}
     try:
         sec_batch = yf.download(
@@ -560,29 +608,24 @@ def precompute_nexus3_rlr(
     except Exception as e:
         print(f"[backtest] Sector index download error: {e}", flush=True)
 
-    # Align all stock closes and Nifty benchmark (ffill prevents N3_NA on missing Yahoo index bars)
     idx = nifty_close.index
     nifty_close = nifty_close.reindex(idx).ffill()
     close_dict = {sym: df["Close"].reindex(idx).ffill() for sym, df in stock_data.items()}
     close_df = pd.DataFrame(close_dict, index=idx)
 
-    # Nifty-relative price ratios & returns (5D, 20D, 60D)
     n_ratio = close_df.div(nifty_close, axis=0)
     rs_n5 = n_ratio.pct_change(5) * 100.0
     rs_n20 = n_ratio.pct_change(20) * 100.0
     rs_n60 = n_ratio.pct_change(60) * 100.0
-    rs_n5_imp = rs_n5 - rs_n5.shift(5)  # improving 5-day RS
+    rs_n5_imp = rs_n5 - rs_n5.shift(5)
 
-    # Cross-sectional percentile ranks (0..100) across point-in-time universe
     r_n20 = rs_n20.rank(axis=1, pct=True) * 100.0
     r_n60 = rs_n60.rank(axis=1, pct=True) * 100.0
     r_n5i = rs_n5_imp.rank(axis=1, pct=True) * 100.0
 
-    # Sector breadth (% of sector stocks closing above their own 20 EMA)
     ema20_df = close_df.ewm(span=20, adjust=False).mean()
     above_ema20 = (close_df > ema20_df).astype(float)
 
-    # Build sector 20D RS ratio & breadth per stock with explicit source tag
     rs_s20_dict: Dict[str, pd.Series] = {}
     breadth_dict: Dict[str, pd.Series] = {}
     src_dict: Dict[str, str] = {}
@@ -600,11 +643,9 @@ def precompute_nexus3_rlr(
             sec_c = sector_closes[sec_ticker].reindex(idx).ffill()
             sec_src = "IDX"
         elif len(syms) >= 3:
-            # Explicit point-in-time equal-weight peer basket fallback
             sec_c = close_df[syms].mean(axis=1)
             sec_src = "PEER"
         else:
-            # Explicit fallback to broad market when no clean sector benchmark exists
             sec_c = nifty_close
             sec_src = "MKT"
 
@@ -617,9 +658,6 @@ def precompute_nexus3_rlr(
     r_s20 = pd.DataFrame(rs_s20_dict, index=idx).rank(axis=1, pct=True) * 100.0
     breadth_df = pd.DataFrame(breadth_dict, index=idx)
 
-    # Weighted NEXUS #3 score (0..100):
-    # 20D RS vs Nifty 25% + 20D RS vs Sector 25% + 60D RS vs Nifty 20%
-    # + Improving 5D RS 15% + Sector Breadth 15%
     n3_score_df = (
         0.25 * r_n20
         + 0.25 * r_s20
@@ -649,6 +687,7 @@ def _simulate_stock(
     nifty_ema50: pd.Series,
     min_score: int,
     n3_data: Optional[Dict[str, Any]] = None,
+    deliv_series: Optional[pd.Series] = None,
 ) -> List[Dict[str, Any]]:
     trades: List[Dict[str, Any]] = []
     if df is None or len(df) < 260:
@@ -661,7 +700,6 @@ def _simulate_stock(
     vol_avg20_s = df["Volume"].rolling(20).mean()
     rvol_arr = (df["Volume"] / vol_avg20_s.replace(0, np.nan)).to_numpy()
 
-    # Pre-extract NumPy arrays once per stock for fast exit-loop indexing
     lows = df["Low"].to_numpy()
     highs = df["High"].to_numpy()
     closes = close.to_numpy()
@@ -699,7 +737,6 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Exact parity: matches indicators.py effective_rvol = max(rvol_live, rvol_prev)
         r_live = float(rvol_arr[i]) if pd.notna(rvol_arr[i]) else 1.0
         r_prev = float(rvol_arr[i - 1]) if pd.notna(rvol_arr[i - 1]) else 1.0
         if max(r_live, r_prev) < 1.2:
@@ -748,7 +785,6 @@ def _simulate_stock(
             i += 1
             continue
 
-        # 5. Pivot entry, Chart-First SL, and Uncapped Chart Target 1
         ref_bar = df.iloc[i]
         entry_above = round(float(ref_bar["High"]) * 1.001, 2)
         atr_sl = round(min(float(ref_bar["Low"]), entry_above - 2.0 * ind["atr14"]), 2)
@@ -760,10 +796,8 @@ def _simulate_stock(
         else:
             sl = atr_sl
 
-        # Use atr_sl for target calculation so T1 stays consistent with v11 (isolating SL only)
         t1, t1_source = find_chart_target(df_slice, entry_above, atr_sl, ind["prev_high20"], ind["prev_low20"])
 
-        # run_id=25 baseline rule: skip setups running into overhead Swing High resistance
         if t1_source == "Swing High":
             i += 1
             continue
@@ -778,7 +812,6 @@ def _simulate_stock(
                 t1 = rr_cap_t1
                 t1_source = f"1:{int(CAP_T1_RR)} R:R Cap"
 
-        # 6. Next day pivot trigger + 3% chase limit
         next_bar = df.iloc[i + 1]
         next_open = float(next_bar["Open"])
         next_high = float(next_bar["High"])
@@ -797,19 +830,16 @@ def _simulate_stock(
             i += 1
             continue
 
-        # NEXUS #2: skip entries occurring right after a failed upside breakout
         n2 = compute_nexus2_sweep(df, i, float(ind["atr14"]), float(ind["effective_rvol"]))
         if n2["dir"] == "UP" and n2["state"] == "RECLAIM_CONF":
             i += 1
             continue
 
-        # Initial 1R unit (volatility-normalized to this stock's structure)
         ema50_entry = float(ema50_arr[i])
         risk_per_share = max(entry_price - ema50_entry, 2.0 * float(ind["atr14"]))
         if risk_per_share <= 0:
             risk_per_share = entry_price * 0.05
 
-        # 7. Walk forward candle-by-candle (3-Pillar Adaptive Exit, using NumPy arrays)
         exit_idx = min(i + 1 + MAX_HOLD_DAYS, n - 1)
         status = "TIME_EXIT"
         exit_price = float(closes[exit_idx])
@@ -831,14 +861,12 @@ def _simulate_stock(
             e20_j = float(ema20_arr[j])
             e50_j = float(ema50_arr[j])
 
-            # Hard safety / catastrophe stop
             if lo <= sl:
                 status = "SL_HIT"
                 exit_price = sl
                 exit_idx = j
                 break
 
-            # Track peak R-multiple seen since entry
             curr_r = (hi - entry_price) / risk_per_share
             if curr_r > max_r_seen:
                 max_r_seen = curr_r
@@ -849,7 +877,6 @@ def _simulate_stock(
                 if max_r_seen >= 1.5:
                     trail_ema20_armed = True
 
-                # Pillar 3: Target 1 milestone -> Runner Mode if momentum is strong
                 if not runner_mode and hi >= t1:
                     if rvol_j >= 1.2 and cl >= e20_j:
                         runner_mode = True
@@ -860,7 +887,6 @@ def _simulate_stock(
                         exit_idx = j
                         break
 
-                # If already in Runner Mode past T1
                 if runner_mode:
                     if cl < e20_j or cl < runner_floor:
                         status = "T1_RUNNER"
@@ -869,21 +895,18 @@ def _simulate_stock(
                         break
                     continue
 
-                # Pillar 2: Closing-basis promoted trailing stops
                 if trail_ema20_armed and cl < e20_j:
                     status = "TRAIL_EMA20"
                     exit_price = cl
                     exit_idx = j
                     break
             else:
-                # Original static target hit
                 if hi >= t1:
                     status = "T1_HIT"
                     exit_price = t1
                     exit_idx = j
                     break
 
-            # Base structural closing-basis EMA stop
             if SL_MODE == "EMA20_CLOSE" and cl < e20_j:
                 status = "SL_HIT"
                 exit_price = cl
@@ -898,19 +921,16 @@ def _simulate_stock(
         raw_pnl = ((exit_price - entry_price) / entry_price) * 100.0
         net_pnl = round(raw_pnl - ESTIMATED_ROUNDTRIP_COST_PCT, 2)
 
-        # NEXUS Engine 3 (shadow-log first: no trade filtering yet)
         rs_prev10 = ((float(closes[i - 10]) / float(closes[i - 70])) - 1.0) * 100.0 if i >= 70 else 0.0
         rs_slope = rs_diff - rs_prev10
         e3 = compute_engine3_compression(df, i, rs_slope, bool(nifty_up_mask.iloc[i]))
 
-        # NEXUS #2 telemetry tag (computed before exit loop)
         n2_tag = (
             f"N2_{n2['dir']}_{n2['state']} (d={n2['depth']}, r={n2['reclaim']})"
             if n2["state"] != "NONE"
             else "N2_NONE"
         )
 
-        # NEXUS #3 telemetry tag (shadow-log only: no trade filtering yet)
         n3_tag = "N3_NA"
         if n3_data and "score" in n3_data:
             dt_i = df.index[i]
@@ -918,9 +938,9 @@ def _simulate_stock(
                 n3_val = float(n3_data["score"].loc[dt_i])
                 n3_tag = f"N3_RLR {n3_val:.1f} ({n3_data.get('src', 'MKT')})"
 
-        # NEXUS #4 telemetry tag (shadow-log only: no trade filtering yet)
-        n4 = compute_nexus4_part_abs(df, i, float(ind["atr14"]))
-        n4_tag = f"N4P(zv={n4['zv']},p20={n4['pud20']},pr={n4['pers']}) N4A(da={n4['da']},rc={n4['rec']})"
+        n4 = compute_nexus4_part_abs(df, i, float(ind["atr14"]), deliv_series=deliv_series)
+        d_str = f",d={n4['deliv_pct']},dz={n4['dz']}" if n4["deliv_pct"] is not None else ""
+        n4_tag = f"N4P(zv={n4['zv']},p20={n4['pud20']},pr={n4['pers']}{d_str}) N4A(da={n4['da']},rc={n4['rec']})"
 
         signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n2_tag}, {n3_tag}, {n4_tag}, {', '.join(tags)}"
 
@@ -972,12 +992,16 @@ def run_nifty500_backtest(
     del nifty_df
     gc.collect()
 
-    # Load OHLCV from /tmp cache or download once
     stock_data = _load_or_download_stocks(symbols, period, on_progress=on_progress)
 
     if on_progress:
         on_progress("Precomputing NEXUS #3 Relative Leadership Rotation...")
     nexus3_map = precompute_nexus3_rlr(stock_data, nifty_close, period)
+
+    if on_progress:
+        on_progress("Loading NSE Delivery% history from Neon...")
+    min_dt = str(nifty_close.index.min().date())
+    delivery_map = load_delivery_map(min_dt)
 
     all_trades: List[Dict[str, Any]] = []
     total_loaded = len(stock_data)
@@ -994,13 +1018,14 @@ def run_nifty500_backtest(
                     nifty_ema50,
                     min_score,
                     n3_data=nexus3_map.get(sym),
+                    deliv_series=delivery_map.get(sym),
                 )
             )
         except Exception as e:
             print(f"[backtest] {sym} error: {e}", flush=True)
             continue
 
-    del stock_data, nexus3_map
+    del stock_data, nexus3_map, delivery_map
     gc.collect()
 
     all_trades.sort(key=lambda t: t["entry_date"])
