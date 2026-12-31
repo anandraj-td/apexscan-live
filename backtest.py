@@ -3,7 +3,7 @@ import io
 import os
 import pickle
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -388,6 +388,70 @@ def compute_engine3_compression(df: pd.DataFrame, i: int, rs_slope: float, nifty
     return {"comp_score": comp_score, "bias_score": bias_score, "bias": bias}
 
 
+def compute_nexus1_structure(
+    df: pd.DataFrame,
+    i: int,
+    ema20_i: float,
+    atr14: float,
+    entry_above: float,
+    ema50_arr: np.ndarray,
+    ema200_arr: np.ndarray,
+    nifty_ext_i: float,
+    breadth_i: float,
+) -> dict:
+    """
+    NEXUS #1 — Market Structure & Regime Intelligence (zero look-ahead, 0-100 score).
+    Uses only bars up to index i (prior 60D high strictly excludes bar i).
+    """
+    if i < 65 or atr14 <= 0:
+        return {"score": 50, "nx": 0.0, "br": 50, "rm": 0.0, "age": 0}
+
+    lo_i = float(df["Low"].iloc[i])
+    cl_i = float(df["Close"].iloc[i])
+
+    # 1) Index Regime Quality (30%): Nifty extension (nx) + market breadth (% > 20 EMA)
+    nx = round(float(nifty_ext_i), 1)
+    # Sweet spot for Nifty pullback continuation: 0.0 to +1.5 ATR above 20 EMA
+    if nx <= 1.5:
+        s_nx = float(np.clip(100.0 - abs(nx - 0.75) * 28.0, 20.0, 100.0))
+    else:
+        s_nx = float(np.clip(100.0 - (nx - 1.5) * 40.0, 0.0, 100.0))
+    br = int(round(float(np.clip(breadth_i, 0.0, 100.0))))
+    s_regime = 0.55 * s_nx + 0.45 * br
+
+    # 2) Pullback Geometry (30%): Low touching 20 EMA zone + strong close back above it
+    pb_l = (lo_i - ema20_i) / atr14
+    pb_c = (cl_i - ema20_i) / atr14
+    s_pbl = float(np.clip(100.0 - abs(pb_l + 0.15) * 55.0, 0.0, 100.0))
+    s_pbc = float(np.clip((pb_c + 0.5) / 1.3 * 100.0, 0.0, 100.0))
+    s_geom = 0.55 * s_pbl + 0.45 * s_pbc
+
+    # 3) Structural Overhead Room (25%): ATR headroom to prior 60D swing high
+    hh60_prior = float(np.max(df["High"].iloc[i - 60 : i].to_numpy(dtype=float)))
+    rm = round((hh60_prior - entry_above) / atr14, 1)
+    # Open air (rm <= 0) or wide room (rm >= 3 ATR) scores well; tight ceiling scores lower
+    if rm <= 0.0:
+        s_room = 95.0
+    else:
+        s_room = float(np.clip(rm / 3.5 * 100.0, 15.0, 100.0))
+
+    # 4) Trend Freshness (15%): consecutive sessions where EMA50 > EMA200
+    age = 0
+    for k in range(i, max(0, i - 252), -1):
+        if ema50_arr[k] > ema200_arr[k]:
+            age += 1
+        else:
+            break
+    # Sweet spot: 20 to 120 sessions; gently penalize very late runs > 160 sessions
+    if age <= 120:
+        s_age = float(np.clip(age / 40.0 * 100.0, 30.0, 100.0))
+    else:
+        s_age = float(np.clip(100.0 - (age - 120) * 0.6, 20.0, 100.0))
+
+    comp = int(round(0.30 * s_regime + 0.30 * s_geom + 0.25 * s_room + 0.15 * s_age))
+    return {"score": comp, "nx": nx, "br": br, "rm": rm, "age": age}
+
+
 def compute_nexus2_sweep(
     df: pd.DataFrame,
     i: int,
@@ -549,15 +613,24 @@ def compute_nexus4_part_abs(
     da = round(rvol_m / (dp + 0.05), 2)
     rec = round((c - l) / (h - l + eps), 2)
 
-    # Optional NSE Delivery% + 60-session robust Z-score (supporting evidence only)
+    # Optional NSE Delivery% + 60-session robust Z-score (timezone-safe date alignment)
     deliv_pct = None
     dz = None
     if deliv_series is not None and not deliv_series.empty:
-        d_aligned = deliv_series.reindex(df.index[: i + 1]).dropna()
-        dt_i = df.index[i]
-        if dt_i in d_aligned.index and len(d_aligned) >= 21:
-            deliv_pct = round(float(d_aligned.loc[dt_i]), 1)
-            hist_vals = d_aligned.loc[d_aligned.index < dt_i].tail(60).to_numpy(dtype=float)
+        dt_i = (
+            pd.Timestamp(df.index[i]).tz_localize(None).normalize()
+            if getattr(df.index[i], "tzinfo", None)
+            else pd.Timestamp(df.index[i]).normalize()
+        )
+        d_idx = deliv_series.index
+        if getattr(d_idx, "tz", None) is not None:
+            d_idx = d_idx.tz_localize(None)
+        d_s = pd.Series(deliv_series.to_numpy(dtype=float), index=d_idx.normalize())
+        d_up_to = d_s.loc[d_s.index <= dt_i]
+        if dt_i in d_up_to.index and len(d_up_to) >= 21:
+            v_dt = d_up_to.loc[dt_i]
+            deliv_pct = round(float(v_dt.iloc[-1] if isinstance(v_dt, pd.Series) else v_dt), 1)
+            hist_vals = d_up_to.loc[d_up_to.index < dt_i].tail(60).to_numpy(dtype=float)
             dz = round(_robust_z(deliv_pct, hist_vals), 2)
 
     return {
@@ -578,10 +651,10 @@ def precompute_nexus3_rlr(
     stock_data: Dict[str, pd.DataFrame],
     nifty_close: pd.Series,
     period: str,
-) -> Dict[str, Dict[str, Any]]:
+) -> Tuple[Dict[str, Dict[str, Any]], pd.Series]:
     """
     NEXUS #3 — Relative Leadership Rotation (zero look-ahead, cross-sectional).
-    Returns {sym: {"score": Series, "src": str}} for shadow logging.
+    Returns ({sym: {"score": Series, "src": str}}, market_breadth_20ema Series).
     """
     sector_map = get_sector_mapping()
     unique_idx_tickers = sorted(set(SECTOR_INDEX_MAP.values()))
@@ -625,6 +698,7 @@ def precompute_nexus3_rlr(
 
     ema20_df = close_df.ewm(span=20, adjust=False).mean()
     above_ema20 = (close_df > ema20_df).astype(float)
+    market_breadth = (above_ema20.mean(axis=1) * 100.0).round(1)
 
     rs_s20_dict: Dict[str, pd.Series] = {}
     breadth_dict: Dict[str, pd.Series] = {}
@@ -676,7 +750,7 @@ def precompute_nexus3_rlr(
         r_n20, r_n60, r_n5i, r_s20, breadth_df, n3_score_df,
     )
     gc.collect()
-    return result
+    return result, market_breadth
 
 
 def _simulate_stock(
@@ -685,6 +759,8 @@ def _simulate_stock(
     nifty_close: pd.Series,
     nifty_ema20: pd.Series,
     nifty_ema50: pd.Series,
+    nifty_ext_s: pd.Series,
+    market_breadth_s: pd.Series,
     min_score: int,
     n3_data: Optional[Dict[str, Any]] = None,
     deliv_series: Optional[pd.Series] = None,
@@ -707,6 +783,7 @@ def _simulate_stock(
     vavg20 = vol_avg20_s.to_numpy()
     ema20_arr = ema20_s.to_numpy()
     ema50_arr = ema50_s.to_numpy()
+    ema200_arr = ema200_s.to_numpy()
 
     nifty_up_mask = (
         (nifty_close > nifty_ema20) & (nifty_ema20 > nifty_ema50)
@@ -731,7 +808,7 @@ def _simulate_stock(
 
         ltp = float(closes[i])
         e50 = float(ema50_arr[i])
-        e200 = float(ema200_s.iloc[i])
+        e200 = float(ema200_arr[i])
         e50_prev = float(ema50_arr[i - 20])
         if not ((ltp > e50) and (e50 > e200) and (e50 > e50_prev)):
             i += 1
@@ -925,6 +1002,15 @@ def _simulate_stock(
         rs_slope = rs_diff - rs_prev10
         e3 = compute_engine3_compression(df, i, rs_slope, bool(nifty_up_mask.iloc[i]))
 
+        # NEXUS #1 shadow log
+        nx_val = float(nifty_ext_s.loc[dt]) if dt in nifty_ext_s.index and pd.notna(nifty_ext_s.loc[dt]) else 0.0
+        br_val = float(market_breadth_s.loc[dt]) if dt in market_breadth_s.index and pd.notna(market_breadth_s.loc[dt]) else 50.0
+        n1 = compute_nexus1_structure(
+            df, i, float(ema20_arr[i]), float(ind["atr14"]), entry_above,
+            ema50_arr, ema200_arr, nx_val, br_val,
+        )
+        n1_tag = f"N1(s={n1['score']},nx={n1['nx']},br={n1['br']},rm={n1['rm']},age={n1['age']})"
+
         n2_tag = (
             f"N2_{n2['dir']}_{n2['state']} (d={n2['depth']}, r={n2['reclaim']})"
             if n2["state"] != "NONE"
@@ -932,17 +1018,15 @@ def _simulate_stock(
         )
 
         n3_tag = "N3_NA"
-        if n3_data and "score" in n3_data:
-            dt_i = df.index[i]
-            if dt_i in n3_data["score"].index:
-                n3_val = float(n3_data["score"].loc[dt_i])
-                n3_tag = f"N3_RLR {n3_val:.1f} ({n3_data.get('src', 'MKT')})"
+        if n3_data and "score" in n3_data and dt in n3_data["score"].index:
+            n3_val = float(n3_data["score"].loc[dt])
+            n3_tag = f"N3_RLR {n3_val:.1f} ({n3_data.get('src', 'MKT')})"
 
         n4 = compute_nexus4_part_abs(df, i, float(ind["atr14"]), deliv_series=deliv_series)
         d_str = f",d={n4['deliv_pct']},dz={n4['dz']}" if n4["deliv_pct"] is not None else ""
         n4_tag = f"N4P(zv={n4['zv']},p20={n4['pud20']},pr={n4['pers']}{d_str}) N4A(da={n4['da']},rc={n4['rec']})"
 
-        signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n2_tag}, {n3_tag}, {n4_tag}, {', '.join(tags)}"
+        signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n1_tag}, {n2_tag}, {n3_tag}, {n4_tag}, {', '.join(tags)}"
 
         trades.append(
             {
@@ -987,16 +1071,30 @@ def run_nifty500_backtest(
 
     nifty_df = yf.download("^NSEI", period=period, interval="1d", auto_adjust=True, multi_level_index=False, progress=False)
     nifty_close = nifty_df["Close"].dropna()
+    nifty_high = nifty_df["High"].reindex(nifty_close.index).ffill()
+    nifty_low = nifty_df["Low"].reindex(nifty_close.index).ffill()
     nifty_ema20 = nifty_close.ewm(span=20, adjust=False).mean()
     nifty_ema50 = nifty_close.ewm(span=50, adjust=False).mean()
-    del nifty_df
+
+    prev_nc = nifty_close.shift(1).fillna(nifty_close)
+    nifty_tr = pd.concat(
+        [
+            nifty_high - nifty_low,
+            (nifty_high - prev_nc).abs(),
+            (nifty_low - prev_nc).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    nifty_atr14 = nifty_tr.ewm(alpha=1 / 14, adjust=False).mean()
+    nifty_ext_s = ((nifty_close - nifty_ema20) / nifty_atr14.replace(0, np.nan)).fillna(0.0)
+    del nifty_df, nifty_high, nifty_low, prev_nc, nifty_tr, nifty_atr14
     gc.collect()
 
     stock_data = _load_or_download_stocks(symbols, period, on_progress=on_progress)
 
     if on_progress:
-        on_progress("Precomputing NEXUS #3 Relative Leadership Rotation...")
-    nexus3_map = precompute_nexus3_rlr(stock_data, nifty_close, period)
+        on_progress("Precomputing NEXUS #3 RLR & Market Breadth...")
+    nexus3_map, market_breadth_s = precompute_nexus3_rlr(stock_data, nifty_close, period)
 
     if on_progress:
         on_progress("Loading NSE Delivery% history from Neon...")
@@ -1016,6 +1114,8 @@ def run_nifty500_backtest(
                     nifty_close,
                     nifty_ema20,
                     nifty_ema50,
+                    nifty_ext_s,
+                    market_breadth_s,
                     min_score,
                     n3_data=nexus3_map.get(sym),
                     deliv_series=delivery_map.get(sym),
