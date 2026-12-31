@@ -549,6 +549,12 @@ def _simulate_stock(
             i += 1
             continue
 
+        # NEXUS #2: skip entries occurring right after a failed upside breakout
+        n2 = compute_nexus2_sweep(df, i, float(ind["atr14"]), float(ind["effective_rvol"]))
+        if n2["dir"] == "UP" and n2["state"] == "RECLAIM_CONF":
+            i += 1
+            continue
+
         # Initial 1R unit (volatility-normalized to this stock's structure)
         ema50_entry = float(ema50_arr[i])
         risk_per_share = max(entry_price - ema50_entry, 2.0 * float(ind["atr14"]))
@@ -655,40 +661,31 @@ def _simulate_stock(
         e3 = compute_engine3_compression(df, i, rs_slope, bool(nifty_up_mask.iloc[i]))
         signals_str = f"{', '.join(tags)}, E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f})"
 
-        # NEXUS #2 (shadow-log first: no trade filtering yet)
-        n2 = compute_nexus2_sweep(df, i, float(ind["atr14"]), float(ind["effective_rvol"]))
-        n2_tag = (
-            f"N2_{n2['dir']}_{n2['state']} (d={n2['depth']}, r={n2['reclaim']})"
-            if n2["state"] != "NONE"
-            else "N2_NONE"
-        )
         signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n2_tag}, {', '.join(tags)}"
 
-       # run_id=27 test: skip entries occurring right after a failed upside breakout
-        if not (n2["dir"] == "UP" and n2["state"] == "RECLAIM_CONF"):
-            trades.append(
-                {
-                    "ticker": sym.replace(".NS", ""),
-                    "signal_date": df.index[i].date(),
-                    "entry_date": df.index[i + 1].date(),
-                    "exit_date": df.index[exit_idx].date(),
-                    "status": status,
-                    "score": int(score),
-                    "entry_above": entry_above,
-                    "entry_price": entry_price,
-                    "sl": round(float(ema20_arr[i]) if SL_MODE == "EMA20_CLOSE" else (float(ema50_arr[i]) if SL_MODE == "EMA50_CLOSE" else sl), 2),
-                    "t1": t1,
-                    "t1_source": t1_source,
-                    "ema20": round(ind["ema20"], 2),
-                    "exit_price": round(exit_price, 2),
-                    "pnl_pct": net_pnl,
-                    "rvol": round(ind["effective_rvol"], 2),
-                    "rsi": round(ind["rsi"], 1),
-                    "adx": ind["adx"],
-                    "rs_diff": rs_diff,
-                    "signals": signals_str[:250],
-                }
-            )
+        trades.append(
+            {
+                "ticker": sym.replace(".NS", ""),
+                "signal_date": df.index[i].date(),
+                "entry_date": df.index[i + 1].date(),
+                "exit_date": df.index[exit_idx].date(),
+                "status": status,
+                "score": int(score),
+                "entry_above": entry_above,
+                "entry_price": entry_price,
+                "sl": round(float(ema20_arr[i]) if SL_MODE == "EMA20_CLOSE" else (float(ema50_arr[i]) if SL_MODE == "EMA50_CLOSE" else sl), 2),
+                "t1": t1,
+                "t1_source": t1_source,
+                "ema20": round(ind["ema20"], 2),
+                "exit_price": round(exit_price, 2),
+                "pnl_pct": net_pnl,
+                "rvol": round(ind["effective_rvol"], 2),
+                "rsi": round(ind["rsi"], 1),
+                "adx": ind["adx"],
+                "rs_diff": rs_diff,
+                "signals": signals_str[:250],
+            }
+        )
         i = exit_idx + 1
 
     return trades
