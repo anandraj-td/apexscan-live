@@ -320,8 +320,8 @@ def scan_batch(
         if batch is not None:
             del batch
         gc.collect()
-    if interval == "1d":
-        print(f"[1D REGIME] ltp={ltp:.2f} | ema20={ema20:.2f} | ema50={ema50:.2f} | atr14={atr14:.2f} | nx={nifty_ext:.2f}")
+    #if interval == "1d":
+    #    print(f"[1D REGIME] ltp={ltp:.2f} | ema20={ema20:.2f} | ema50={ema50:.2f} | atr14={atr14:.2f} | nx={nifty_ext:.2f}")
     return len(chunk), results, funnel
 
 def get_prev_closes(yf_syms: List[str]) -> Dict[str, float]:
