@@ -143,7 +143,7 @@
           </tr>
         </thead>
         <tbody id="j-open-body">
-          <tr><td colspan="9" class="empty-row">No open signals yet.</td></tr>
+          <tr><td colspan="10" class="empty-row">No open signals yet.</td></tr>
         </tbody>
       </table>
     </div>
@@ -164,7 +164,7 @@
           </tr>
         </thead>
         <tbody id="j-closed-body">
-          <tr><td colspan="7" class="empty-row">No closed trades yet.</td></tr>
+          <tr><td colspan="8" class="empty-row">No closed trades yet.</td></tr>
         </tbody>
       </table>
     </div>
@@ -231,18 +231,7 @@
       }
       return false;
     }
-/*
-    async function checkAdminAccess() {
-      try {
-        const res = await fetch('/api/me');
-        if (!res.ok) return;
-        const me = await res.json();
-        if (me.is_admin) {
-          document.getElementById('btn-backtest').style.display = 'inline-block';
-        }
-      } catch (e) {}
-    }
-*/
+
     async function checkAdminAccess() {
       try {
         const res = await fetch('/api/me');
@@ -256,9 +245,6 @@
         }
       } catch (e) {}
     }
-
-
-
 
     async function triggerBacktest() {
       const panel = document.getElementById('backtest-report-panel');
@@ -336,20 +322,27 @@
         const exp = k.expectancy ?? 0;
         document.getElementById('j-expectancy').textContent = `${exp >= 0 ? '+' : ''}${exp}%`;
 
+        const formatMaxHigh = (t) => {
+          if (t.max_high === null || t.max_high === undefined) return '-';
+          const g = Number(t.max_gain_pct || 0);
+          return `₹${t.max_high} <span style="color:#4ade80;font-size:10px;">(+${g.toFixed(1)}%)</span>`;
+        };
+
         const openBody = document.getElementById('j-open-body');
         if (!data.open_trades || data.open_trades.length === 0) {
-          openBody.innerHTML = '<tr><td colspan="9" class="empty-row">No open signals yet.</td></tr>';
+          openBody.innerHTML = '<tr><td colspan="10" class="empty-row">No open signals yet.</td></tr>';
         } else {
           openBody.innerHTML = data.open_trades.map(t => {
             const ltpStr = (t.ltp !== null && t.ltp !== undefined) ? `₹${t.ltp}` : '-';
+            const mhStr = formatMaxHigh(t);
             const uPct = Number(t.unrealized_pct || 0);
-            let uCol = '#e2e8f0'; // default for 0
+            let uCol = '#e2e8f0';
             let uText = '0.00%';
             if (uPct > 0) {
-              uCol = '#4ade80';   // green
+              uCol = '#4ade80';
               uText = `+${uPct.toFixed(2)}%`;
             } else if (uPct < 0) {
-              uCol = '#f87171';   // red
+              uCol = '#f87171';
               uText = `${uPct.toFixed(2)}%`;
             }
             return `
@@ -359,6 +352,7 @@
                 <td style="color:#4ade80;font-weight:600;">${t.score}</td>
                 <td>₹${t.entry}</td>
                 <td style="color:#e2e8f0;">${ltpStr}</td>
+                <td style="color:#e2e8f0;">${mhStr}</td>
                 <td style="font-weight:700;color:${uCol};">${uText}</td>
                 <td style="color:#f87171;">₹${t.sl}</td>
                 <td style="color:#4ade80;">₹${t.t1}</td>
@@ -370,10 +364,11 @@
 
         const closedBody = document.getElementById('j-closed-body');
         if (!data.closed_trades || data.closed_trades.length === 0) {
-          closedBody.innerHTML = '<tr><td colspan="7" class="empty-row">No closed trades yet.</td></tr>';
+          closedBody.innerHTML = '<tr><td colspan="8" class="empty-row">No closed trades yet.</td></tr>';
         } else {
           closedBody.innerHTML = data.closed_trades.map(t => {
             const bCls = t.status === 'T1_HIT' ? 'long' : (t.status === 'SL_HIT' ? 'short' : 'neutral');
+            const mhStr = formatMaxHigh(t);
             const pnl = t.pnl_pct ?? 0;
             const pnlCol = pnl >= 0 ? '#4ade80' : '#f87171';
             return `
@@ -383,6 +378,7 @@
                 <td><span class="badge ${bCls}">${t.status}</span></td>
                 <td>₹${t.entry}</td>
                 <td>₹${t.exit_price ?? '-'}</td>
+                <td style="color:#e2e8f0;">${mhStr}</td>
                 <td style="font-weight:700;color:${pnlCol};">${pnl >= 0 ? '+' : ''}${pnl}%</td>
                 <td style="color:#94a3b8;font-size:11px;">${t.exit_at || ''}</td>
               </tr>
