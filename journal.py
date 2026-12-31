@@ -9,7 +9,7 @@ import config
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ESTIMATED_ROUNDTRIP_COST_PCT = 0.30  # Brokerage, STT, stamp duty, slippage
-MAX_HOLD_DAYS = {"1d": 20, "1wk": 84, "1mo": 180}
+MAX_HOLD_DAYS = {"1d": 30, "1wk": 84, "1mo": 180}
 
 
 def _get_conn():

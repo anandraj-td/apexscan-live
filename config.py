@@ -9,6 +9,10 @@ RS_LOOKBACK_MAP = {"1d": 60, "1wk": 13, "1mo": 6}
 EMA50_SLOPE_LOOKBACK_MAP = {"1d": 20, "1wk": 8, "1mo": 3}
 ROC_LOOKBACK_MAP = {"1d": 125, "1wk": 26, "1mo": 6}  # ~6-month momentum
 
+MAX_NIFTY_EXT_ATR = 2.5
+BT_MIN_RVOL = 1.2
+CATASTROPHE_SL_PCT = 0.12
+
 # --- Cache TTLs (seconds) ---
 SCAN_CACHE_TTL = 900           # 15 minutes
 LIQUID_CACHE_TTL = 86400       # 24 hours

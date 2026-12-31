@@ -123,6 +123,7 @@ def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, 
                     scanner.scan_batch,
                     c, interval, period, min_score,
                     regime["trend"], regime["bench_ret"], strict_regime,
+                    regime.get("nifty_ext",0.0),
                 )
                 for c in chunks
             ]
@@ -157,7 +158,25 @@ def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, 
         # --- Performance Log: record new In-Buy-Zone triggers & close open hits ---
         if results:
             journal.log_triggered_setups(results)
-            price_map = {r["ticker"]: r["ltp"] for r in results if "ticker" in r and "ltp" in r}
+
+        price_map = {r["ticker"]: r["ltp"] for r in results if "ticker" in r and "ltp" in r}
+        open_trades = journal.get_journal_summary().get("open_trades") or []
+        missing_open = [
+            str(t.get("ticker", "")).strip().upper()
+            for t in open_trades
+            if t.get("ticker") and t.get("ticker") not in price_map
+        ]
+        if missing_open:
+            try:
+                q_data = scanner.fetch_live_quotes(missing_open)
+                q_map = q_data.get("quotes", {}) if isinstance(q_data, dict) else {}
+                for sym in missing_open:
+                    val = q_map.get(sym, {}).get("ltp")
+                    if val is not None:
+                        price_map[sym] = float(val)
+            except Exception:
+                pass
+        if price_map:
             journal.update_open_trades(price_map)
     finally:
         with SCAN_LOCK:

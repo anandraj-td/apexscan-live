@@ -19,6 +19,13 @@ from indicators import (
     find_chart_target,
 )
 
+
+from strategies.daily import analyze_daily
+from strategies.weekly import analyze_weekly
+from strategies.monthly  import analyze_monthly
+
+
+
 LIQUID_CACHE: Dict[str, Any] = {"timestamp": 0.0, "symbols": []}
 PREV_CLOSE_CACHE: Dict[str, Any] = {"date": "", "closes": {}}
 FUNDAMENTAL_CACHE: Dict[str, Any] = {}
@@ -123,7 +130,7 @@ def get_multibagger_profile(yf_sym: str, mb_tech_ready: bool = False) -> Dict[st
     FUNDAMENTAL_CACHE[yf_sym] = {"ts": now, "data": profile}
     return profile
 
-
+'''
 def get_nifty_regime_and_rs(interval: str = "1d", period: str = "2y") -> Dict[str, Any]:
     df = yf.download("^NSEI", period=period, interval=interval, auto_adjust=True, multi_level_index=False, progress=False)
     if df is None or df.empty or len(df) < 25:
@@ -144,7 +151,39 @@ def get_nifty_regime_and_rs(interval: str = "1d", period: str = "2y") -> Dict[st
     if ltp < ema20 and ema20 < ema50:
         return {"trend": "DOWNTREND", "nifty_ltp": ltp, "bias": "CASH / DEFENSIVE", "bench_ret": round(bench_ret * 100, 2)}
     return {"trend": "SIDEWAYS", "nifty_ltp": ltp, "bias": "HIGH CONVICTION ONLY", "bench_ret": round(bench_ret * 100, 2)}
+'''
 
+def get_nifty_regime_and_rs(interval: str = "1d", period: str = "2y") -> Dict[str, Any]:
+    df = yf.download("^NSEI", period=period, interval=interval, auto_adjust=True, multi_level_index=False, progress=False)
+    if df is None or df.empty or len(df) < 25:
+        return {"trend": "SIDEWAYS", "nifty_ltp": None, "bias": "SELECTIVE", "bench_ret": 0.0, "nifty_ext": 0.0}
+
+    close = df["Close"].dropna()
+    high = df["High"].dropna()
+    low = df["Low"].dropna()
+    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+    ltp = round(float(close.iloc[-1]), 2)
+
+    tr = pd.concat(
+        [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr14 = float(tr.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1])
+    nifty_ext = round((ltp - ema20) / atr14, 2) if atr14 > 0 else 0.0
+
+    rs_lb = config.RS_LOOKBACK_MAP.get(interval, 60)
+    bench_ret = float((close.iloc[-1] / close.iloc[-1 - rs_lb]) - 1.0) if len(close) > rs_lb else 0.0
+
+    del df
+    gc.collect()
+
+    if ltp > ema20 and ema20 > ema50:
+        bias = "OVEREXTENDED — SKIP 1D" if (interval == "1d" and nifty_ext >= config.MAX_NIFTY_EXT_ATR) else "LONG ONLY"
+        return {"trend": "UPTREND", "nifty_ltp": ltp, "bias": bias, "bench_ret": round(bench_ret * 100, 2), "nifty_ext": nifty_ext}
+    if ltp < ema20 and ema20 < ema50:
+        return {"trend": "DOWNTREND", "nifty_ltp": ltp, "bias": "CASH / DEFENSIVE", "bench_ret": round(bench_ret * 100, 2), "nifty_ext": nifty_ext}
+    return {"trend": "SIDEWAYS", "nifty_ltp": ltp, "bias": "HIGH CONVICTION ONLY", "bench_ret": round(bench_ret * 100, 2), "nifty_ext": nifty_ext}
 
 def _prefilter_chunk(sub: List[str]) -> List[str]:
     passed: List[str] = []
@@ -207,7 +246,7 @@ def get_liquid_universe(on_progress: Optional[Callable[[str, int], None]] = None
     LIQUID_CACHE["symbols"] = final_list
     return final_list
 
-
+'''
 def scan_batch(
     chunk: List[str],
     interval: str,
@@ -241,7 +280,47 @@ def scan_batch(
             del batch
         gc.collect()
     return len(chunk), results, funnel
+'''
 
+def scan_batch(
+    chunk: List[str],
+    interval: str,
+    period: str,
+    min_score: int,
+    market_trend: str,
+    bench_ret_pct: float,
+    strict_regime: bool,
+    nifty_ext: float = 0.0,
+):
+    results, funnel = [], {"liquid": 0, "stage2": 0, "trigger": 0}
+    batch = None
+    try:
+        batch = yf.download(tickers=chunk, period=period, interval=interval, auto_adjust=True, group_by="ticker", threads=False, progress=False)
+        if batch is not None and not batch.empty:
+            for sym in chunk:
+                try:
+                    df = extract_ticker_df(batch, sym)
+                    if df.empty:
+                        continue
+                    if interval == "1d":
+                        setup = analyze_daily(sym, df, min_score, market_trend, bench_ret_pct, strict_regime, nifty_ext=nifty_ext, funnel=funnel)
+                    elif interval == "1wk":
+                        setup = analyze_weekly(sym, df, min_score, market_trend, bench_ret_pct, strict_regime, funnel=funnel)
+                    else:
+                        setup = analyze_monthly(sym, df, min_score, market_trend, bench_ret_pct, strict_regime, funnel=funnel)
+                    del df
+                    if setup:
+                        setup.update(get_multibagger_profile(sym, mb_tech_ready=setup.get("mb_tech_ready", False)))
+                        results.append(setup)
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    finally:
+        if batch is not None:
+            del batch
+        gc.collect()
+    return len(chunk), results, funnel
 
 def get_prev_closes(yf_syms: List[str]) -> Dict[str, float]:
     today_str = datetime.now(config.IST).strftime("%Y-%m-%d")
