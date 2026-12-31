@@ -494,6 +494,7 @@
             document.querySelectorAll(`.chg-${sym}`).forEach(el => applyChange(el, q[sym].chg, q[sym].pct));
           }
         });
+        /* Keep #nifty-badge synced strictly to the 1d strategy regime from loadScan()
         if (data.nifty_trend) {
           const bEl = document.getElementById('nifty-badge');
           if (bEl) {
@@ -501,6 +502,7 @@
             bEl.className = 'badge ' + (data.nifty_trend === 'BULLISH' ? 'long' : data.nifty_trend === 'BEARISH' ? 'short' : 'neutral');
           }
         }
+        */
       } catch (e) {} finally { quoteInFlight = false; }
     }
 

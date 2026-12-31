@@ -321,7 +321,7 @@ def scan_batch(
             del batch
         gc.collect()
     if interval == "1d":
-        print(f"[1D DEBUG] nx={nifty_ext:.2f} | trend={market_trend} | chunk={len(chunk)} | funnel={funnel} | hits={len(results)}")
+        print(f"[1D REGIME] ltp={ltp:.2f} | ema20={ema20:.2f} | ema50={ema50:.2f} | atr14={atr14:.2f} | nx={nifty_ext:.2f}")
     return len(chunk), results, funnel
 
 def get_prev_closes(yf_syms: List[str]) -> Dict[str, float]:
