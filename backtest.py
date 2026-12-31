@@ -664,29 +664,31 @@ def _simulate_stock(
         )
         signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n2_tag}, {', '.join(tags)}"
 
-        trades.append(
-            {
-                "ticker": sym.replace(".NS", ""),
-                "signal_date": df.index[i].date(),
-                "entry_date": df.index[i + 1].date(),
-                "exit_date": df.index[exit_idx].date(),
-                "status": status,
-                "score": int(score),
-                "entry_above": entry_above,
-                "entry_price": entry_price,
-                "sl": round(float(ema20_arr[i]) if SL_MODE == "EMA20_CLOSE" else (float(ema50_arr[i]) if SL_MODE == "EMA50_CLOSE" else sl), 2),
-                "t1": t1,
-                "t1_source": t1_source,
-                "ema20": round(ind["ema20"], 2),
-                "exit_price": round(exit_price, 2),
-                "pnl_pct": net_pnl,
-                "rvol": round(ind["effective_rvol"], 2),
-                "rsi": round(ind["rsi"], 1),
-                "adx": ind["adx"],
-                "rs_diff": rs_diff,
-                "signals": signals_str[:250],
-            }
-        )
+       # run_id=27 test: skip entries occurring right after a failed upside breakout
+        if not (n2["dir"] == "UP" and n2["state"] == "RECLAIM_CONF"):
+            trades.append(
+                {
+                    "ticker": sym.replace(".NS", ""),
+                    "signal_date": df.index[i].date(),
+                    "entry_date": df.index[i + 1].date(),
+                    "exit_date": df.index[exit_idx].date(),
+                    "status": status,
+                    "score": int(score),
+                    "entry_above": entry_above,
+                    "entry_price": entry_price,
+                    "sl": round(float(ema20_arr[i]) if SL_MODE == "EMA20_CLOSE" else (float(ema50_arr[i]) if SL_MODE == "EMA50_CLOSE" else sl), 2),
+                    "t1": t1,
+                    "t1_source": t1_source,
+                    "ema20": round(ind["ema20"], 2),
+                    "exit_price": round(exit_price, 2),
+                    "pnl_pct": net_pnl,
+                    "rvol": round(ind["effective_rvol"], 2),
+                    "rsi": round(ind["rsi"], 1),
+                    "adx": ind["adx"],
+                    "rs_diff": rs_diff,
+                    "signals": signals_str[:250],
+                }
+            )
         i = exit_idx + 1
 
     return trades
