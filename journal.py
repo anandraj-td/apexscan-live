@@ -1,8 +1,9 @@
 import os
-from datetime import datetime
-from typing import Any, Dict, List
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
 
 import psycopg2
+import yfinance as yf
 from psycopg2.extras import RealDictCursor
 
 import config
@@ -16,6 +17,80 @@ def _get_conn():
     if not DATABASE_URL:
         return None
     return psycopg2.connect(DATABASE_URL)
+
+
+def _fetch_period_high(ticker: str, start_dt: datetime, end_dt: datetime) -> Optional[float]:
+    """Fetches highest intraday High from yfinance between start_dt and end_dt (inclusive)."""
+    try:
+        sym = ticker if (ticker.endswith(".NS") or ticker.endswith(".BO") or "^" in ticker) else f"{ticker}.NS"
+        start_str = start_dt.astimezone(config.IST).strftime("%Y-%m-%d")
+        # yfinance 'end' is exclusive, so add 1 day
+        end_str = (end_dt.astimezone(config.IST) + timedelta(days=1)).strftime("%Y-%m-%d")
+        df = yf.download(sym, start=start_str, end=end_str, interval="1d", progress=False, auto_adjust=False)
+        if df is None or df.empty:
+            return None
+        high_col = df["High"]
+        if hasattr(high_col, "iloc") and getattr(high_col, "ndim", 1) > 1:
+            val = float(high_col.max().max())
+        else:
+            val = float(high_col.max())
+        return round(val, 2) if val > 0 else None
+    except Exception:
+        return None
+
+
+def backfill_missing_max_high() -> int:
+    """
+    Finds any position (OPEN or closed) where max_high IS NULL,
+    fetches the highest price from entry date till now (OPEN) or exit date (closed),
+    and updates max_high and max_gain_pct in Postgres.
+    """
+    if not DATABASE_URL:
+        return 0
+    conn = _get_conn()
+    if conn is None:
+        return 0
+    updated = 0
+    now_ist = datetime.now(config.IST)
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM signal_journal WHERE max_high IS NULL;")
+            rows = cur.fetchall()
+            if not rows:
+                return 0
+
+            for r in rows:
+                ticker = r["ticker"]
+                entry = float(r["entry"])
+                status = r["status"]
+                opened_at = r["opened_at"] or now_ist
+                end_dt = now_ist if status == "OPEN" else (r["exit_at"] or now_ist)
+
+                fetched_high = _fetch_period_high(ticker, opened_at, end_dt)
+                candidates = [entry]
+                if fetched_high is not None:
+                    candidates.append(fetched_high)
+                if status != "OPEN" and r.get("exit_price") is not None:
+                    candidates.append(float(r["exit_price"]))
+
+                cur_high = round(max(candidates), 2)
+                max_gain_pct = round(((cur_high - entry) / entry) * 100.0, 2) if entry > 0 else 0.0
+
+                cur.execute(
+                    """
+                    UPDATE signal_journal
+                    SET max_high = %s, max_gain_pct = %s
+                    WHERE id = %s;
+                    """,
+                    (cur_high, max_gain_pct, r["id"]),
+                )
+                updated += 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+    finally:
+        conn.close()
+    return updated
 
 
 def init_db() -> bool:
@@ -56,12 +131,15 @@ def init_db() -> bool:
                 """
             )
         conn.commit()
-        return True
     except Exception:
         conn.rollback()
         return False
     finally:
         conn.close()
+
+    # Auto-backfill any existing rows missing max_high
+    backfill_missing_max_high()
+    return True
 
 
 def log_triggered_setups(setups: List[Dict[str, Any]]) -> int:
@@ -200,6 +278,9 @@ def get_journal_summary(limit_closed: int = 100) -> Dict[str, Any]:
         "open_trades": [],
         "closed_trades": [],
     }
+    # Fill any NULL max_high rows automatically before returning summary
+    backfill_missing_max_high()
+
     conn = _get_conn()
     if conn is None:
         return empty
