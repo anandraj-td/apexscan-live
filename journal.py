@@ -39,11 +39,17 @@ def init_db() -> bool:
                     t1 NUMERIC(12, 2) NOT NULL,
                     t1_source VARCHAR(32) DEFAULT '',
                     ema20 NUMERIC(12, 2),
+                    max_high NUMERIC(12, 2),
+                    max_gain_pct NUMERIC(8, 2),
                     opened_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     exit_price NUMERIC(12, 2),
                     exit_at TIMESTAMPTZ,
                     pnl_pct NUMERIC(8, 2)
                 );
+                ALTER TABLE signal_journal
+                    ADD COLUMN IF NOT EXISTS max_high NUMERIC(12, 2);
+                ALTER TABLE signal_journal
+                    ADD COLUMN IF NOT EXISTS max_gain_pct NUMERIC(8, 2);
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_open_signal
                 ON signal_journal (ticker, timeframe)
                 WHERE status = 'OPEN';
@@ -76,11 +82,12 @@ def log_triggered_setups(setups: List[Dict[str, Any]]) -> int:
                 if s.get("score", 0) < 90 or "In Buy Zone" not in buy_note:
                     continue
                 signals_str = ", ".join(s.get("signals", []))
+                entry_val = float(s["entry"])
                 cur.execute(
                     """
                     INSERT INTO signal_journal
-                        (ticker, timeframe, status, score, signals, entry, sl, t1, t1_source, ema20)
-                    VALUES (%s, %s, 'OPEN', %s, %s, %s, %s, %s, %s, %s)
+                        (ticker, timeframe, status, score, signals, entry, sl, t1, t1_source, ema20, max_high, max_gain_pct)
+                    VALUES (%s, %s, 'OPEN', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (ticker, timeframe) WHERE status = 'OPEN' DO NOTHING;
                     """,
                     (
@@ -88,11 +95,13 @@ def log_triggered_setups(setups: List[Dict[str, Any]]) -> int:
                         s.get("timeframe", "1d"),
                         int(s["score"]),
                         signals_str,
-                        float(s["entry"]),
+                        entry_val,
                         float(s["sl"]),
                         float(s["t1"]),
                         str(s.get("t1_source", "")),
                         float(s.get("ema20", 0.0)),
+                        round(entry_val, 2),
+                        0.0,
                     ),
                 )
                 if cur.rowcount == 1:
@@ -107,8 +116,8 @@ def log_triggered_setups(setups: List[Dict[str, Any]]) -> int:
 
 def update_open_trades(price_map: Dict[str, float]) -> int:
     """
-    Checks all OPEN trades against latest LTPs and closes them on
-    SL_HIT, T1_HIT, or TIME_EXIT.
+    Checks all OPEN trades against latest LTPs, tracks peak favorable high (MFE),
+    and closes them on SL_HIT, T1_HIT, or TIME_EXIT.
     """
     if not price_map or not DATABASE_URL:
         return 0
@@ -133,6 +142,11 @@ def update_open_trades(price_map: Dict[str, float]) -> int:
                 opened_at = r["opened_at"]
                 age_days = (now_ist - opened_at).days if opened_at else 0
 
+                prev_high = float(r["max_high"]) if r.get("max_high") is not None else entry
+                cur_high = round(max(prev_high, ltp), 2)
+                max_gain_pct = round(((cur_high - entry) / entry) * 100.0, 2) if entry > 0 else 0.0
+                made_new_high = (r.get("max_high") is None) or (cur_high > prev_high)
+
                 new_status = None
                 if ltp <= sl:
                     new_status = "SL_HIT"
@@ -147,12 +161,22 @@ def update_open_trades(price_map: Dict[str, float]) -> int:
                     cur.execute(
                         """
                         UPDATE signal_journal
-                        SET status = %s, exit_price = %s, exit_at = NOW(), pnl_pct = %s
+                        SET status = %s, exit_price = %s, exit_at = NOW(), pnl_pct = %s,
+                            max_high = %s, max_gain_pct = %s
                         WHERE id = %s;
                         """,
-                        (new_status, round(ltp, 2), net_pnl, r["id"]),
+                        (new_status, round(ltp, 2), net_pnl, cur_high, max_gain_pct, r["id"]),
                     )
                     closed += 1
+                elif made_new_high:
+                    cur.execute(
+                        """
+                        UPDATE signal_journal
+                        SET max_high = %s, max_gain_pct = %s
+                        WHERE id = %s;
+                        """,
+                        (cur_high, max_gain_pct, r["id"]),
+                    )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -191,7 +215,7 @@ def get_journal_summary(limit_closed: int = 100) -> Dict[str, Any]:
             closed_rows = [dict(r) for r in cur.fetchall()]
 
         for r in open_rows + closed_rows:
-            for k in ("entry", "sl", "t1", "ema20", "exit_price", "pnl_pct"):
+            for k in ("entry", "sl", "t1", "ema20", "max_high", "max_gain_pct", "exit_price", "pnl_pct"):
                 if r.get(k) is not None:
                     r[k] = float(r[k])
             if r.get("opened_at"):
