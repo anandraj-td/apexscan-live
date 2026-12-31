@@ -5,12 +5,12 @@ import pickle
 import time
 from typing import Any, Callable, Dict, List, Optional
 
+import numpy as np
 import pandas as pd
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import requests
 import yfinance as yf
-import numpy as np
 
 import config
 from indicators import (
@@ -37,7 +37,7 @@ SL_MODE = "EMA50_CLOSE"
 CATASTROPHE_SL_PCT = 0.12   # 12% hard safety stop for closing-basis modes
 ADAPTIVE_EXIT = True        # 3-Pillar Adaptive Exit System (set False for static EMA50_CLOSE + hard T1)
 
-# Fix 2: Local disk cache (zero logic impact; avoids re-downloading 500 stocks on repeat runs)
+# Local disk cache (zero logic impact; avoids re-downloading 500 stocks on repeat runs)
 CACHE_DIR = "/tmp"
 CACHE_TTL_HOURS = 12
 
@@ -186,7 +186,7 @@ def _load_or_download_stocks(
     period: str,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, pd.DataFrame]:
-    """Fix 2: Caches downloaded OHLCV data in /tmp for CACHE_TTL_HOURS to skip repeat Yahoo calls."""
+    """Caches downloaded OHLCV data in /tmp for CACHE_TTL_HOURS to skip repeat Yahoo calls."""
     cache_path = os.path.join(CACHE_DIR, f"nifty500_bt_cache_{period}.pkl")
     if os.path.exists(cache_path):
         age_hrs = (time.time() - os.path.getmtime(cache_path)) / 3600.0
@@ -241,6 +241,7 @@ def _load_or_download_stocks(
             print(f"[backtest] Cache write error: {e}", flush=True)
 
     return data
+
 
 def compute_engine3_compression(df: pd.DataFrame, i: int, rs_slope: float, nifty_up: bool) -> dict:
     """
@@ -315,6 +316,7 @@ def compute_engine3_compression(df: pd.DataFrame, i: int, rs_slope: float, nifty
     bias = "BULLISH" if bias_score >= 25 else ("BEARISH" if bias_score <= -25 else "NEUTRAL")
 
     return {"comp_score": comp_score, "bias_score": bias_score, "bias": bias}
+
 
 def compute_nexus2_sweep(
     df: pd.DataFrame,
@@ -394,6 +396,7 @@ def compute_nexus2_sweep(
 
     return {"state": "NONE", "dir": "NONE", "depth": 0.0, "reclaim": 0.0}
 
+
 def _simulate_stock(
     sym: str,
     df: pd.DataFrame,
@@ -413,7 +416,7 @@ def _simulate_stock(
     vol_avg20_s = df["Volume"].rolling(20).mean()
     rvol_arr = (df["Volume"] / vol_avg20_s.replace(0, np.nan)).to_numpy()
 
-    # Fix 3: Pre-extract NumPy arrays once per stock for fast exit-loop indexing
+    # Pre-extract NumPy arrays once per stock for fast exit-loop indexing
     lows = df["Low"].to_numpy()
     highs = df["High"].to_numpy()
     closes = close.to_numpy()
@@ -451,7 +454,7 @@ def _simulate_stock(
             i += 1
             continue
 
-        # Fix 1 (exact parity): matches indicators.py effective_rvol = max(rvol_live, rvol_prev)
+        # Exact parity: matches indicators.py effective_rvol = max(rvol_live, rvol_prev)
         r_live = float(rvol_arr[i]) if pd.notna(rvol_arr[i]) else 1.0
         r_prev = float(rvol_arr[i - 1]) if pd.notna(rvol_arr[i - 1]) else 1.0
         if max(r_live, r_prev) < 1.2:
@@ -515,7 +518,7 @@ def _simulate_stock(
         # Use atr_sl for target calculation so T1 stays 100% identical to v11 (isolating SL only)
         t1, t1_source = find_chart_target(df_slice, entry_above, atr_sl, ind["prev_high20"], ind["prev_low20"])
 
-        # run_id=25 test: skip setups running into overhead Swing High resistance
+        # run_id=25 baseline rule: skip setups running into overhead Swing High resistance
         if t1_source == "Swing High":
             i += 1
             continue
@@ -627,11 +630,6 @@ def _simulate_stock(
                     exit_price = cl
                     exit_idx = j
                     break
-              #  if be_armed and cl < entry_price:
-              #      status = "BE_EXIT"
-              #      exit_price = cl
-              #      exit_idx = j
-              #      break
             else:
                 # Original static target hit
                 if hi >= t1:
@@ -659,8 +657,13 @@ def _simulate_stock(
         rs_prev10 = ((float(closes[i - 10]) / float(closes[i - 70])) - 1.0) * 100.0 if i >= 70 else 0.0
         rs_slope = rs_diff - rs_prev10
         e3 = compute_engine3_compression(df, i, rs_slope, bool(nifty_up_mask.iloc[i]))
-        signals_str = f"{', '.join(tags)}, E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f})"
 
+        # NEXUS #2 telemetry tag (computed before exit loop)
+        n2_tag = (
+            f"N2_{n2['dir']}_{n2['state']} (d={n2['depth']}, r={n2['reclaim']})"
+            if n2["state"] != "NONE"
+            else "N2_NONE"
+        )
         signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n2_tag}, {', '.join(tags)}"
 
         trades.append(
@@ -711,7 +714,7 @@ def run_nifty500_backtest(
     del nifty_df
     gc.collect()
 
-    # Fix 2: Load OHLCV from /tmp cache or download once
+    # Load OHLCV from /tmp cache or download once
     stock_data = _load_or_download_stocks(symbols, period, on_progress=on_progress)
 
     all_trades: List[Dict[str, Any]] = []
@@ -721,7 +724,8 @@ def run_nifty500_backtest(
             on_progress(f"Simulating {idx}/{total_loaded} stocks...")
         try:
             all_trades.extend(_simulate_stock(sym, df_s, nifty_close, nifty_ema20, nifty_ema50, min_score))
-        except Exception:
+        except Exception as e:
+            print(f"[backtest] {sym} error: {e}", flush=True)
             continue
 
     del stock_data
