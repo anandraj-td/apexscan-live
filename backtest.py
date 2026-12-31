@@ -41,6 +41,23 @@ ADAPTIVE_EXIT = True        # 3-Pillar Adaptive Exit System (set False for stati
 CACHE_DIR = "/tmp"
 CACHE_TTL_HOURS = 12
 
+# NEXUS #3: Official NSE sector index mapping
+SECTOR_INDEX_MAP = {
+    "Information Technology": "^CNXIT",
+    "Financial Services": "^NSEBANK",
+    "Healthcare": "^CNXPHARMA",
+    "Automobile and Auto Components": "^CNXAUTO",
+    "Fast Moving Consumer Goods": "^CNXFMCG",
+    "Metals & Mining": "^CNXMETAL",
+    "Oil Gas & Consumable Fuels": "^CNXENERGY",
+    "Power": "^CNXENERGY",
+    "Realty": "^CNXREALTY",
+    "Construction": "^CNXINFRA",
+    "Construction Materials": "^CNXINFRA",
+    "Capital Goods": "^CNXINFRA",
+    "Media Entertainment & Publication": "^CNXMEDIA",
+}
+
 
 def _get_conn():
     if not DATABASE_URL:
@@ -165,6 +182,25 @@ def get_nifty500_symbols() -> List[str]:
         print(f"[backtest] NSE fallback fetch error: {e}", flush=True)
 
     return config.DEFAULT_UNIVERSE
+
+
+def get_sector_mapping() -> Dict[str, str]:
+    """Reads symbol -> Industry mapping from local Nifty 500 CSV."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for fname in ("ind_nifty500list.csv", "MW-NIFTY-500.csv"):
+        path = os.path.join(base_dir, fname)
+        if os.path.exists(path):
+            try:
+                df = pd.read_csv(path)
+                df.columns = [str(c).strip() for c in df.columns]
+                if "Symbol" in df.columns and "Industry" in df.columns:
+                    return {
+                        f"{str(r['Symbol']).strip().upper()}.NS": str(r["Industry"]).strip()
+                        for _, r in df.dropna(subset=["Symbol", "Industry"]).iterrows()
+                    }
+            except Exception as e:
+                print(f"[backtest] Sector map read error ({fname}): {e}", flush=True)
+    return {}
 
 
 def _extract_df(batch: pd.DataFrame, sym: str) -> pd.DataFrame:
@@ -397,6 +433,121 @@ def compute_nexus2_sweep(
     return {"state": "NONE", "dir": "NONE", "depth": 0.0, "reclaim": 0.0}
 
 
+def precompute_nexus3_rlr(
+    stock_data: Dict[str, pd.DataFrame],
+    nifty_close: pd.Series,
+    period: str,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    NEXUS #3 — Relative Leadership Rotation (zero look-ahead, cross-sectional).
+    Returns {sym: {"score": Series, "src": str}} for shadow logging in run_id=30.
+    """
+    sector_map = get_sector_mapping()
+    unique_idx_tickers = sorted(set(SECTOR_INDEX_MAP.values()))
+
+    # Download sector indices with consistent auto_adjust=True
+    sector_closes: Dict[str, pd.Series] = {}
+    try:
+        sec_batch = yf.download(
+            tickers=unique_idx_tickers,
+            period=period,
+            interval="1d",
+            auto_adjust=True,
+            group_by="ticker",
+            threads=True,
+            progress=False,
+        )
+        for sec_t in unique_idx_tickers:
+            try:
+                s_df = _extract_df(sec_batch, sec_t)
+                if not s_df.empty and "Close" in s_df.columns:
+                    sector_closes[sec_t] = s_df["Close"].dropna()
+            except Exception:
+                continue
+        del sec_batch
+    except Exception as e:
+        print(f"[backtest] Sector index download error: {e}", flush=True)
+
+    # Align all stock closes to Nifty trading calendar
+    idx = nifty_close.index
+    close_dict = {sym: df["Close"].reindex(idx).ffill() for sym, df in stock_data.items()}
+    close_df = pd.DataFrame(close_dict, index=idx)
+
+    # Nifty-relative price ratios & returns (5D, 20D, 60D)
+    n_ratio = close_df.div(nifty_close, axis=0)
+    rs_n5 = n_ratio.pct_change(5) * 100.0
+    rs_n20 = n_ratio.pct_change(20) * 100.0
+    rs_n60 = n_ratio.pct_change(60) * 100.0
+    rs_n5_imp = rs_n5 - rs_n5.shift(5)  # improving 5-day RS
+
+    # Cross-sectional percentile ranks (0..100) across point-in-time universe
+    r_n20 = rs_n20.rank(axis=1, pct=True) * 100.0
+    r_n60 = rs_n60.rank(axis=1, pct=True) * 100.0
+    r_n5i = rs_n5_imp.rank(axis=1, pct=True) * 100.0
+
+    # Sector breadth (% of sector stocks closing above their own 20 EMA)
+    ema20_df = close_df.ewm(span=20, adjust=False).mean()
+    above_ema20 = (close_df > ema20_df).astype(float)
+
+    # Build sector 20D RS ratio & breadth per stock with explicit source tag
+    rs_s20_dict: Dict[str, pd.Series] = {}
+    breadth_dict: Dict[str, pd.Series] = {}
+    src_dict: Dict[str, str] = {}
+
+    ind_groups: Dict[str, List[str]] = {}
+    for sym in close_df.columns:
+        ind_name = sector_map.get(sym, "UNMAPPED")
+        ind_groups.setdefault(ind_name, []).append(sym)
+
+    for ind_name, syms in ind_groups.items():
+        grp_breadth = above_ema20[syms].mean(axis=1) * 100.0
+        sec_ticker = SECTOR_INDEX_MAP.get(ind_name)
+
+        if sec_ticker and sec_ticker in sector_closes:
+            sec_c = sector_closes[sec_ticker].reindex(idx).ffill()
+            sec_src = "IDX"
+        elif len(syms) >= 3:
+            # Explicit point-in-time equal-weight peer basket fallback
+            sec_c = close_df[syms].mean(axis=1)
+            sec_src = "PEER"
+        else:
+            # Explicit fallback to broad market when no clean sector benchmark exists
+            sec_c = nifty_close
+            sec_src = "MKT"
+
+        for sym in syms:
+            s_ratio = close_df[sym] / sec_c.replace(0, np.nan)
+            rs_s20_dict[sym] = s_ratio.pct_change(20) * 100.0
+            breadth_dict[sym] = grp_breadth
+            src_dict[sym] = sec_src
+
+    r_s20 = pd.DataFrame(rs_s20_dict, index=idx).rank(axis=1, pct=True) * 100.0
+    breadth_df = pd.DataFrame(breadth_dict, index=idx)
+
+    # Weighted NEXUS #3 score (0..100):
+    # 20D RS vs Nifty 25% + 20D RS vs Sector 25% + 60D RS vs Nifty 20%
+    # + Improving 5D RS 15% + Sector Breadth 15%
+    n3_score_df = (
+        0.25 * r_n20
+        + 0.25 * r_s20
+        + 0.20 * r_n60
+        + 0.15 * r_n5i
+        + 0.15 * breadth_df
+    ).round(1)
+
+    result: Dict[str, Dict[str, Any]] = {}
+    for sym in n3_score_df.columns:
+        result[sym] = {"score": n3_score_df[sym].dropna(), "src": src_dict[sym]}
+
+    del (
+        close_df, ema20_df, above_ema20, n_ratio,
+        rs_n5, rs_n20, rs_n60, rs_n5_imp,
+        r_n20, r_n60, r_n5i, r_s20, breadth_df, n3_score_df,
+    )
+    gc.collect()
+    return result
+
+
 def _simulate_stock(
     sym: str,
     df: pd.DataFrame,
@@ -404,6 +555,7 @@ def _simulate_stock(
     nifty_ema20: pd.Series,
     nifty_ema50: pd.Series,
     min_score: int,
+    n3_data: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     trades: List[Dict[str, Any]] = []
     if df is None or len(df) < 260:
@@ -515,7 +667,7 @@ def _simulate_stock(
         else:
             sl = atr_sl
 
-        # Use atr_sl for target calculation so T1 stays 100% identical to v11 (isolating SL only)
+        # Use atr_sl for target calculation so T1 stays consistent with v11 (isolating SL only)
         t1, t1_source = find_chart_target(df_slice, entry_above, atr_sl, ind["prev_high20"], ind["prev_low20"])
 
         # run_id=25 baseline rule: skip setups running into overhead Swing High resistance
@@ -664,7 +816,16 @@ def _simulate_stock(
             if n2["state"] != "NONE"
             else "N2_NONE"
         )
-        signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n2_tag}, {', '.join(tags)}"
+
+        # NEXUS #3 telemetry tag (shadow-log only: no trade filtering yet)
+        n3_tag = "N3_NA"
+        if n3_data and "score" in n3_data:
+            dt_i = df.index[i]
+            if dt_i in n3_data["score"].index:
+                n3_val = float(n3_data["score"].loc[dt_i])
+                n3_tag = f"N3_RLR {n3_val:.1f} ({n3_data.get('src', 'MKT')})"
+
+        signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n2_tag}, {n3_tag}, {', '.join(tags)}"
 
         trades.append(
             {
@@ -717,18 +878,32 @@ def run_nifty500_backtest(
     # Load OHLCV from /tmp cache or download once
     stock_data = _load_or_download_stocks(symbols, period, on_progress=on_progress)
 
+    if on_progress:
+        on_progress("Precomputing NEXUS #3 Relative Leadership Rotation...")
+    nexus3_map = precompute_nexus3_rlr(stock_data, nifty_close, period)
+
     all_trades: List[Dict[str, Any]] = []
     total_loaded = len(stock_data)
     for idx, (sym, df_s) in enumerate(stock_data.items(), start=1):
         if on_progress and (idx % 25 == 0 or idx == total_loaded):
             on_progress(f"Simulating {idx}/{total_loaded} stocks...")
         try:
-            all_trades.extend(_simulate_stock(sym, df_s, nifty_close, nifty_ema20, nifty_ema50, min_score))
+            all_trades.extend(
+                _simulate_stock(
+                    sym,
+                    df_s,
+                    nifty_close,
+                    nifty_ema20,
+                    nifty_ema50,
+                    min_score,
+                    n3_data=nexus3_map.get(sym),
+                )
+            )
         except Exception as e:
             print(f"[backtest] {sym} error: {e}", flush=True)
             continue
 
-    del stock_data
+    del stock_data, nexus3_map
     gc.collect()
 
     all_trades.sort(key=lambda t: t["entry_date"])
