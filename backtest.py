@@ -433,6 +433,98 @@ def compute_nexus2_sweep(
     return {"state": "NONE", "dir": "NONE", "depth": 0.0, "reclaim": 0.0}
 
 
+def compute_nexus4_part_abs(df: pd.DataFrame, i: int, atr14: float) -> dict:
+    """
+    NEXUS #4 — Participation Intelligence (Engine 1) + Absorption Intelligence (Engine 2).
+    Uses only bars up to index i (prior windows strictly exclude bar i for baselines).
+    Note: DeliveryQty/Delivery% is not provided by yfinance and is excluded explicitly.
+    """
+    if i < 65 or atr14 <= 0:
+        return {
+            "rvol_m": 1.0,
+            "zv": 0.0,
+            "zval": 0.0,
+            "pud10": 0.0,
+            "pud20": 0.0,
+            "pers": 0,
+            "da": 0.0,
+            "rec": 0.5,
+        }
+
+    eps = 1e-6
+    opens = df["Open"].to_numpy(dtype=float)
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    vols = df["Volume"].to_numpy(dtype=float)
+
+    def _robust_z(cur_val: float, hist: np.ndarray) -> float:
+        valid = hist[np.isfinite(hist)]
+        if len(valid) < 20:
+            return 0.0
+        med = float(np.median(valid))
+        mad = float(np.median(np.abs(valid - med)))
+        if mad <= 1e-9:
+            return 0.0
+        return float(np.clip((cur_val - med) / (1.4826 * mad), -5.0, 5.0))
+
+    # --- Engine 1: Participation Intelligence ---
+    v_cur = max(vols[i], 0.0)
+    v_prev20 = vols[i - 20 : i]
+    med_v20 = float(np.median(v_prev20)) if len(v_prev20) == 20 else 0.0
+    rvol_m = (v_cur / med_v20) if med_v20 > 0 else 1.0
+
+    # Robust volume anomaly (60-session prior window on log volume)
+    lv_cur = float(np.log(max(v_cur, 1.0)))
+    lv_hist = np.log(np.maximum(vols[i - 60 : i], 1.0))
+    zv = round(_robust_z(lv_cur, lv_hist), 2)
+
+    # Traded-value anomaly (Close * Volume)
+    tval = closes[i - 60 : i + 1] * vols[i - 60 : i + 1]
+    lval_cur = float(np.log(max(tval[-1], 1.0)))
+    lval_hist = np.log(np.maximum(tval[:-1], 1.0))
+    zval = round(_robust_z(lval_cur, lval_hist), 2)
+
+    # Up/Down participation imbalance (close-to-close sign) over 10D & 20D
+    def _pud(win: int) -> float:
+        c_now = closes[i - win + 1 : i + 1]
+        c_prv = closes[i - win : i]
+        v_win = vols[i - win + 1 : i + 1]
+        v_tot = float(np.sum(v_win))
+        if v_tot <= 0:
+            return 0.0
+        up_v = float(np.sum(v_win[c_now > c_prv]))
+        dn_v = float(np.sum(v_win[c_now < c_prv]))
+        return round((up_v - dn_v) / v_tot, 2)
+
+    pud10 = _pud(10)
+    pud20 = _pud(20)
+
+    # Persistence: count of bars in last 5 sessions with prior-median RVOL >= 1.2
+    pers = 0
+    for k in range(i - 4, i + 1):
+        mv = float(np.median(vols[k - 20 : k]))
+        if mv > 0 and (vols[k] / mv) >= 1.2:
+            pers += 1
+
+    # --- Engine 2: Absorption Intelligence ---
+    o, h, l, c = opens[i], highs[i], lows[i], closes[i]
+    dp = max(0.0, o - c) / atr14
+    da = round(rvol_m / (dp + 0.05), 2)
+    rec = round((c - l) / (h - l + eps), 2)
+
+    return {
+        "rvol_m": round(rvol_m, 2),
+        "zv": zv,
+        "zval": zval,
+        "pud10": pud10,
+        "pud20": pud20,
+        "pers": pers,
+        "da": da,
+        "rec": rec,
+    }
+
+
 def precompute_nexus3_rlr(
     stock_data: Dict[str, pd.DataFrame],
     nifty_close: pd.Series,
@@ -440,7 +532,7 @@ def precompute_nexus3_rlr(
 ) -> Dict[str, Dict[str, Any]]:
     """
     NEXUS #3 — Relative Leadership Rotation (zero look-ahead, cross-sectional).
-    Returns {sym: {"score": Series, "src": str}} for shadow logging in run_id=30.
+    Returns {sym: {"score": Series, "src": str}} for shadow logging.
     """
     sector_map = get_sector_mapping()
     unique_idx_tickers = sorted(set(SECTOR_INDEX_MAP.values()))
@@ -468,8 +560,9 @@ def precompute_nexus3_rlr(
     except Exception as e:
         print(f"[backtest] Sector index download error: {e}", flush=True)
 
-    # Align all stock closes to Nifty trading calendar
+    # Align all stock closes and Nifty benchmark (ffill prevents N3_NA on missing Yahoo index bars)
     idx = nifty_close.index
+    nifty_close = nifty_close.reindex(idx).ffill()
     close_dict = {sym: df["Close"].reindex(idx).ffill() for sym, df in stock_data.items()}
     close_df = pd.DataFrame(close_dict, index=idx)
 
@@ -825,7 +918,11 @@ def _simulate_stock(
                 n3_val = float(n3_data["score"].loc[dt_i])
                 n3_tag = f"N3_RLR {n3_val:.1f} ({n3_data.get('src', 'MKT')})"
 
-        signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n2_tag}, {n3_tag}, {', '.join(tags)}"
+        # NEXUS #4 telemetry tag (shadow-log only: no trade filtering yet)
+        n4 = compute_nexus4_part_abs(df, i, float(ind["atr14"]))
+        n4_tag = f"N4P(zv={n4['zv']},p20={n4['pud20']},pr={n4['pers']}) N4A(da={n4['da']},rc={n4['rec']})"
+
+        signals_str = f"E3_COMP {e3['comp_score']} ({e3['bias']} {e3['bias_score']:+.0f}), {n2_tag}, {n3_tag}, {n4_tag}, {', '.join(tags)}"
 
         trades.append(
             {
