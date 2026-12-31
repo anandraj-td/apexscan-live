@@ -437,6 +437,11 @@ def _simulate_stock(
         # Use atr_sl for target calculation so T1 stays 100% identical to v11 (isolating SL only)
         t1, t1_source = find_chart_target(df_slice, entry_above, atr_sl, ind["prev_high20"], ind["prev_low20"])
 
+        # run_id=25 test: skip setups running into overhead Swing High resistance
+        if t1_source == "Swing High":
+            i += 1
+            continue
+
         if entry_above <= sl or t1 <= entry_above:
             i += 1
             continue
