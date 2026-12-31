@@ -802,6 +802,11 @@ def _simulate_stock(
             i += 1
             continue
 
+        nx_val = float(nifty_ext_s.loc[dt]) if dt in nifty_ext_s.index and pd.notna(nifty_ext_s.loc[dt]) else 0.0
+        if nx_val >= 2.5:
+            i += 1
+            continue
+
         if not bool(wk_uptrend.iloc[i]):
             i += 1
             continue
