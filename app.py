@@ -159,10 +159,9 @@ def require_admin(request: Request) -> str:
     return email
 
 
-# Disable auto-generated /docs, /redoc, /openapi.json so routes aren't exposed publicly
 app = FastAPI(
     title="Arovik AR Terminal",
-    version="4.5.0",
+    version="4.6.0",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -246,7 +245,8 @@ def run_full_scan_job(
             SCAN_STATUS[interval]["total"] = total
             ALL_SCAN_STATE["progress"] = f"[{interval.upper()}] {msg}"
 
-    universe = scanner.get_liquid_universe(on_progress=_update_progress)
+    # Uses daily_liquid for 1d and htf_liquid for 1wk/1mo
+    universe = scanner.get_liquid_universe(on_progress=_update_progress, interval=interval)
     chunks = [universe[i : i + config.SCAN_CHUNK_SIZE] for i in range(0, len(universe), config.SCAN_CHUNK_SIZE)]
     total_chunks = max(1, len(chunks))
 
@@ -292,7 +292,6 @@ def run_full_scan_job(
                     SCAN_STATUS[interval]["progress"] = msg
                     ALL_SCAN_STATE["progress"] = f"[{interval.upper()}] {msg}"
 
-        # Persist completed run to Postgres scan_runs history
         save_scan_run(
             timeframe=interval,
             trigger_type=trigger_type,
@@ -357,7 +356,6 @@ def trigger_all_scans(
     min_score: int = config.DEFAULT_MIN_SCORE,
     trigger_type: str = "auto",
 ) -> bool:
-    """Returns True if a new scan was started, False if already running or fresh."""
     with SCAN_LOCK:
         if ALL_SCAN_STATE["running"]:
             return False
@@ -379,7 +377,6 @@ def trigger_all_scans(
 
 
 def _auto_scan_scheduler():
-    """Runs scheduled scans Mon–Fri in IST, skipping weekends and config.NSE_HOLIDAYS."""
     slots = getattr(config, "AUTO_SCAN_SLOTS_IST", [(7, 0), (10, 0), (12, 0), (14, 0), (15, 10), (18, 0)])
     holidays = getattr(config, "NSE_HOLIDAYS", set())
 
@@ -388,7 +385,6 @@ def _auto_scan_scheduler():
             now_ist = datetime.now(config.IST)
             date_str = now_ist.strftime("%Y-%m-%d")
 
-            # Skip Saturday (5), Sunday (6), and NSE holidays
             if now_ist.weekday() < 5 and date_str not in holidays:
                 for hh, mm in slots:
                     slot_key = f"{date_str} {hh:02d}:{mm:02d}"
@@ -450,6 +446,16 @@ def regime_endpoint(interval: str = Query("1d"), _user: str = Depends(require_au
 @app.get("/api/quotes")
 def quotes_endpoint(symbols: str = Query(""), _user: str = Depends(require_auth)):
     return scanner.fetch_live_quotes(symbols.split(","))
+
+
+@app.get("/api/chart")
+def chart_endpoint(
+    symbol: str = Query(..., description="Ticker e.g. SCPL, RELIANCE, NVDA"),
+    market: str = Query("IN", description="IN, US, or COMMODITY"),
+    interval: str = Query("1d", description="1d, 1wk, or 1mo"),
+    _user: str = Depends(require_auth),
+):
+    return scanner.get_chart_data(symbol, market=market.upper(), interval=interval)
 
 
 @app.get("/api/check")
@@ -523,23 +529,26 @@ def scan_all_endpoint(
     min_score: int = Query(config.DEFAULT_MIN_SCORE),
     _user: str = Depends(require_auth),
 ):
-    # Hydrate from Postgres if memory cache is empty (e.g., after a Render restart)
     if not SCAN_CACHE:
         load_latest_scan_cache_from_db()
 
-    # Cross-check open positions from signal_journal
-    open_map: Dict[tuple, Dict[str, Any]] = {}
+    # Cross-check open positions by ticker across ALL timeframes
+    open_map: Dict[str, Dict[str, Any]] = {}
     try:
         open_trades = journal.get_journal_summary().get("open_trades") or []
         for t in open_trades:
             tk = str(t.get("ticker", "")).strip().upper()
-            tf_key = str(t.get("timeframe", "1d"))
-            open_map[(tk, tf_key)] = t
+            if tk:
+                open_map[tk] = t
     except Exception:
         pass
 
     combined = []
-    regime = {"trend": "SCANNING", "nifty_ltp": None, "bias": "WAIT"}
+    regime = {
+        "trend": "SCANNING" if ALL_SCAN_STATE["running"] else "NO DATA",
+        "nifty_ltp": None,
+        "bias": "WAIT",
+    }
     total_scanned = 0
     latest_ts = scanner.now_ist_str()
 
@@ -556,10 +565,11 @@ def scan_all_endpoint(
                     item = dict(s)
                     item["timeframe"] = tf
                     tk = str(item.get("ticker", "")).strip().upper()
-                    pos = open_map.get((tk, tf))
+                    pos = open_map.get(tk)
                     if pos:
                         item["in_position"] = True
                         item["position_status"] = "TRAIL" if pos.get("t1_reached") else "OPEN"
+                        item["position_tf"] = str(pos.get("timeframe", "")).upper()
                         item["position_entry"] = pos.get("entry")
                     else:
                         item["in_position"] = False

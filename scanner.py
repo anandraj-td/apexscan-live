@@ -31,6 +31,8 @@ LIQUID_CACHE: Dict[str, Any] = {
 }
 PREV_CLOSE_CACHE: Dict[str, Any] = {"date": "", "closes": {}}
 FUNDAMENTAL_CACHE: Dict[str, Any] = {}
+CHART_CACHE: Dict[str, Any] = {}
+CHART_CACHE_TTL = 300  # 5 minutes
 
 
 def now_ist_str() -> str:
@@ -203,7 +205,6 @@ def _prefilter_chunk(sub: List[str]) -> Tuple[List[str], List[str]]:
                     turnover_cr = (last_c * avg_v20) / 1e7
                     turnover_recent_cr = (last_c * float(vol.tail(3).mean())) / 1e7
 
-                    # Daily Universe (1d)
                     lane_a = (last_c >= config.PREFILTER_MIN_PRICE) and (turnover_cr >= config.PREFILTER_MIN_TURNOVER_CR)
                     lane_b = False
                     if not lane_a and last_c >= 20.0 and (turnover_cr >= 0.5 or turnover_recent_cr >= 1.0):
@@ -213,7 +214,6 @@ def _prefilter_chunk(sub: List[str]) -> Tuple[List[str], List[str]]:
                     if is_daily:
                         daily_passed.append(sym)
 
-                    # Higher-Timeframe Universe (1wk / 1mo)
                     if is_daily:
                         htf_passed.append(sym)
                     elif last_c >= htf_min_price:
@@ -302,10 +302,13 @@ def scan_batch(
                         setup = analyze_weekly(sym, df, min_score, market_trend, bench_ret_pct, strict_regime, funnel=funnel)
                     else:
                         setup = analyze_monthly(sym, df, min_score, market_trend, bench_ret_pct, strict_regime, funnel=funnel)
-                    del df
                     if setup:
+                        c_s = df["Close"]
+                        setup.setdefault("ema20", round(float(c_s.ewm(span=20, adjust=False).mean().iloc[-1]), 2))
+                        setup.setdefault("ema50", round(float(c_s.ewm(span=50, adjust=False).mean().iloc[-1]), 2))
                         setup.update(get_multibagger_profile(sym, mb_tech_ready=setup.get("mb_tech_ready", False)))
                         results.append(setup)
+                    del df
                 except Exception:
                     continue
     except Exception as e:
@@ -400,6 +403,66 @@ def resolve_symbol(raw_symbol: str, market: str = "IN") -> Tuple[str, str, str, 
     if not sym.endswith((".NS", ".BO")) and not sym.startswith("^"):
         return f"{sym}.NS", sym, "₹", "^NSEI"
     return sym, sym.replace(".NS", "").replace(".BO", ""), "₹", "^NSEI"
+
+
+def get_chart_data(raw_symbol: str, market: str = "IN", interval: str = "1d") -> Dict[str, Any]:
+    """Returns OHLCV candles + EMA 20/50 series for Lightweight Charts modal."""
+    if interval not in ("1d", "1wk", "1mo"):
+        interval = "1d"
+    yf_sym, disp_sym, currency, _ = resolve_symbol(raw_symbol, market)
+    cache_key = f"{yf_sym}|{interval}"
+    now = time.time()
+    cached = CHART_CACHE.get(cache_key)
+    if cached and (now - cached["ts"] < CHART_CACHE_TTL):
+        return cached["data"]
+
+    period_map = {"1d": "1y", "1wk": "3y", "1mo": "10y"}
+    period = period_map.get(interval, "1y")
+    df = None
+    try:
+        df = yf.download(yf_sym, period=period, interval=interval, auto_adjust=True, multi_level_index=False, progress=False)
+        if df is None or df.empty:
+            return {"error": f"No chart data available for {disp_sym} ({interval})."}
+        df = df.dropna().copy()
+        close = df["Close"]
+        ema20_s = close.ewm(span=20, adjust=False).mean()
+        ema50_s = close.ewm(span=50, adjust=False).mean()
+
+        candles, volume, ema20, ema50 = [], [], [], []
+        for idx, row in df.iterrows():
+            dt_str = idx.strftime("%Y-%m-%d")
+            o = round(float(row["Open"]), 2)
+            h = round(float(row["High"]), 2)
+            l = round(float(row["Low"]), 2)
+            c = round(float(row["Close"]), 2)
+            v = float(row["Volume"]) if "Volume" in row and pd.notna(row["Volume"]) else 0.0
+            candles.append({"time": dt_str, "open": o, "high": h, "low": l, "close": c})
+            volume.append({
+                "time": dt_str,
+                "value": v,
+                "color": "rgba(74, 222, 128, 0.35)" if c >= o else "rgba(248, 113, 113, 0.35)",
+            })
+            ema20.append({"time": dt_str, "value": round(float(ema20_s.loc[idx]), 2)})
+            ema50.append({"time": dt_str, "value": round(float(ema50_s.loc[idx]), 2)})
+
+        payload = {
+            "ticker": disp_sym,
+            "yf_symbol": yf_sym,
+            "currency": currency,
+            "interval": interval,
+            "candles": candles,
+            "volume": volume,
+            "ema20": ema20,
+            "ema50": ema50,
+        }
+        CHART_CACHE[cache_key] = {"ts": now, "data": payload}
+        return payload
+    except Exception as e:
+        return {"error": f"Chart error for {disp_sym}: {e}"}
+    finally:
+        if df is not None:
+            del df
+        gc.collect()
 
 
 def analyze_single_ticker(raw_symbol: str, market: str = "IN", interval: str = "1d") -> Dict[str, Any]:

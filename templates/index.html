@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Arovik AR Terminal</title>
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
     body { background: #0b0f19; color: #e2e8f0; padding: 14px; }
@@ -12,12 +13,14 @@
     .controls { display: flex; gap: 6px; align-items: center; }
     select { background: #131b2e; color: #e2e8f0; border: 1px solid #334155; padding: 7px 8px; border-radius: 8px; font-size: 12px; font-weight: 600; }
     button { background: #2563eb; color: #fff; border: none; padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .btn-chart { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; }
     .search-bar { display: flex; gap: 6px; margin-bottom: 10px; }
     .search-bar input { flex: 1; background: #131b2e; color: #e2e8f0; border: 1px solid #334155; padding: 8px 10px; border-radius: 8px; font-size: 12px; text-transform: uppercase; }
     .regime { background: #131b2e; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; gap: 6px; }
     .funnel { font-size: 11px; color: #64748b; margin-bottom: 6px; display: flex; justify-content: space-between; }
     .status { font-size: 11px; color: #94a3b8; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; }
     .clock { color: #38bdf8; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .section-divider { font-size: 12px; font-weight: 700; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.04em; margin: 16px 0 8px; padding-bottom: 4px; border-bottom: 1px solid #1e293b; }
     .badge { padding: 4px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; white-space: nowrap; }
     .long { background: rgba(34,197,94,0.18); color: #4ade80; }
     .short { background: rgba(239,68,68,0.18); color: #f87171; }
@@ -31,24 +34,31 @@
     .card-1wk { background: rgba(234,179,8,0.09); border: 1px solid rgba(234,179,8,0.35); border-left: 4px solid #eab308; }
     .card-1mo { background: rgba(56,189,248,0.10); border: 1px solid rgba(56,189,248,0.35); border-left: 4px solid #38bdf8; }
     .card-mb { border-color: rgba(168,85,247,0.65); }
+    .card-open { opacity: 0.92; border-style: dashed; }
     .card-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; flex-wrap: wrap; }
     .badges-wrap { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
     .ticker-wrap { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px; }
     .ticker { font-size: 16px; font-weight: 700; }
     .ltp { font-size: 14px; color: #e2e8f0; font-variant-numeric: tabular-nums; transition: color 0.3s ease; }
     .chg { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
-    .tick-up { color: #4ade80 !important; }
-    .tick-down { color: #f87171 !important; }
-    .signals { font-size: 12px; color: #38bdf8; margin-bottom: 6px; line-height: 1.4; }
     .mb-line { font-size: 11px; color: #c084fc; margin-bottom: 6px; line-height: 1.3; }
-    .buy-note { font-size: 11px; color: #e2e8f0; background: rgba(15,23,42,0.75); border-radius: 6px; padding: 6px 8px; margin: 6px 0 10px 0; border-left: 2px solid #4ade80; }
+    .buy-note { font-size: 11px; color: #e2e8f0; background: rgba(15,23,42,0.75); border-radius: 6px; padding: 6px 8px; margin: 6px 0 10px 0; border-left: 2px solid #4ade80; line-height: 1.4; }
     .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; font-size: 12px; }
     .box { background: rgba(11,15,25,0.85); padding: 8px; border-radius: 8px; text-align: center; }
     .box-wide { grid-column: span 2; }
     .label { color: #64748b; font-size: 10px; margin-bottom: 2px; }
     .val { font-weight: 700; font-size: 13px; }
-    .meta { margin-top: 8px; font-size: 11px; color: #94a3b8; display: flex; justify-content: space-between; }
+    .meta { margin-top: 8px; font-size: 11px; color: #94a3b8; display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
     .loading { text-align: center; padding: 40px 10px; color: #94a3b8; font-size: 14px; }
+
+    /* Chart Modal */
+    .chart-modal { display: none; position: fixed; inset: 0; background: rgba(2,6,23,0.86); z-index: 9999; align-items: center; justify-content: center; padding: 12px; }
+    .chart-modal.open { display: flex; }
+    .chart-box { background: #0f172a; border: 1px solid #334155; border-radius: 12px; width: 100%; max-width: 960px; padding: 12px; }
+    .chart-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+    .chart-title { font-size: 15px; font-weight: 700; color: #38bdf8; }
+    .chart-legend { font-size: 11px; color: #94a3b8; display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+    #tv-chart { width: 100%; height: 420px; }
 
     /* Performance Log & Backtest Report */
     .perf-panel { background: #131b2e; border: 1px solid #1e293b; border-radius: 12px; padding: 14px; margin-top: 18px; }
@@ -98,6 +108,18 @@
     <span id="live-clock" class="clock">--:--:-- IST</span>
   </div>
   <div id="list" class="loading">Loading latest scan: Daily → Weekly → Monthly...</div>
+
+  <!-- Interactive Chart Modal -->
+  <div id="chart-modal" class="chart-modal" onclick="if(event.target===this) closeChartModal()">
+    <div class="chart-box">
+      <div class="chart-head">
+        <div id="chart-title" class="chart-title">Chart</div>
+        <button class="perf-refresh" onclick="closeChartModal()">✕ Close</button>
+      </div>
+      <div id="chart-legend" class="chart-legend"></div>
+      <div id="tv-chart"></div>
+    </div>
+  </div>
 
   <!-- Performance Log Panel -->
   <section id="performance-log-panel" class="perf-panel">
@@ -218,6 +240,28 @@
 
   <script>
     let pollTimer = null, btPollTimer = null, activeTickers = [], lastPrices = {}, quoteInFlight = false;
+    let tvChart = null;
+    let cardLookup = {}; // Stores card levels by key for dynamic buy_note & chart modal
+
+    function buildSmartBuyNote(ltp, entry, ema20, sl, cur = '₹') {
+      const p = Number(ltp), e = Number(entry), e20 = Number(ema20), stop = Number(sl);
+      if (!e || !p) return `Wait to buy above ${cur}${entry}`;
+      const extPct = ((p - e) / e) * 100;
+
+      if (p < e) {
+        return `Wait for breakout above ${cur}${e} (SL ${cur}${stop}).`;
+      }
+      if (extPct <= 4.0) {
+        return `In buy zone (+${extPct.toFixed(1)}% above ${cur}${e} pivot) • SL ${cur}${stop}.`;
+      }
+      if (e20 && p > e20) {
+        return `Extended (+${extPct.toFixed(1)}% above ${cur}${e} pivot) — wait for pullback near 20 EMA (${cur}${e20}) or entry zone.`;
+      }
+      if (e20 && p <= e20) {
+        return `Extended vs pivot (+${extPct.toFixed(1)}%) & below 20 EMA (${cur}${e20}) — wait for pullback to ${cur}${e} or reclaim above 20 EMA.`;
+      }
+      return `Extended (+${extPct.toFixed(1)}% above ${cur}${e} pivot) — avoid chasing.`;
+    }
 
     async function logout() {
       await fetch('/api/logout', { method: 'POST' });
@@ -259,6 +303,98 @@
         loadScan(false);
       } catch (e) {
         alert('Could not start manual rescan. Please try again.');
+      }
+    }
+
+    async function openChartModal(sym, interval = '1d', market = 'IN', entry = null, sl = null, t1 = null, cur = '₹') {
+      const modal = document.getElementById('chart-modal');
+      const title = document.getElementById('chart-title');
+      const legend = document.getElementById('chart-legend');
+      const container = document.getElementById('tv-chart');
+
+      modal.classList.add('open');
+      title.textContent = `${sym} (${interval.toUpperCase()}) — Loading...`;
+      legend.innerHTML = '';
+      container.innerHTML = '';
+
+      if (tvChart) {
+        tvChart.remove();
+        tvChart = null;
+      }
+
+      try {
+        const res = await fetch(`/api/chart?symbol=${encodeURIComponent(sym)}&market=${encodeURIComponent(market)}&interval=${encodeURIComponent(interval)}`);
+        if (handleAuthFail(res)) return;
+        const data = await res.json();
+        if (data.error) {
+          title.textContent = `${sym} — Chart Error`;
+          container.innerHTML = `<div class="loading" style="color:#f87171;">${data.error}</div>`;
+          return;
+        }
+
+        const c = data.currency || cur;
+        title.textContent = `${data.ticker} (${data.interval.toUpperCase()})`;
+        legend.innerHTML = `
+          <span style="color:#38bdf8;">━ EMA 20</span>
+          <span style="color:#facc15;">━ EMA 50</span>
+          ${entry != null ? `<span style="color:#60a5fa;">┄ ENTRY ${c}${entry}</span>` : ''}
+          ${sl != null ? `<span style="color:#f87171;">━ SL ${c}${sl}</span>` : ''}
+          ${t1 != null ? `<span style="color:#4ade80;">━ T1 ${c}${t1}</span>` : ''}
+        `;
+
+        tvChart = LightweightCharts.createChart(container, {
+          width: container.clientWidth || 600,
+          height: 420,
+          layout: { background: { color: '#0f172a' }, textColor: '#94a3b8' },
+          grid: { vertLines: { color: '#1e293b' }, horzLines: { color: '#1e293b' } },
+          rightPriceScale: { borderColor: '#334155' },
+          timeScale: { borderColor: '#334155', timeVisible: true },
+        });
+
+        const candleSeries = tvChart.addCandlestickSeries({
+          upColor: '#4ade80',
+          downColor: '#f87171',
+          borderVisible: false,
+          wickUpColor: '#4ade80',
+          wickDownColor: '#f87171',
+        });
+        candleSeries.setData(data.candles);
+
+        const volSeries = tvChart.addHistogramSeries({
+          priceFormat: { type: 'volume' },
+          priceScaleId: '',
+        });
+        volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+        volSeries.setData(data.volume);
+
+        const ema20Series = tvChart.addLineSeries({ color: '#38bdf8', lineWidth: 2 });
+        ema20Series.setData(data.ema20);
+
+        const ema50Series = tvChart.addLineSeries({ color: '#facc15', lineWidth: 2 });
+        ema50Series.setData(data.ema50);
+
+        if (entry != null) {
+          candleSeries.createPriceLine({ price: Number(entry), color: '#60a5fa', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: 'ENTRY' });
+        }
+        if (sl != null) {
+          candleSeries.createPriceLine({ price: Number(sl), color: '#f87171', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: 'SL' });
+        }
+        if (t1 != null) {
+          candleSeries.createPriceLine({ price: Number(t1), color: '#4ade80', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: 'T1' });
+        }
+
+        tvChart.timeScale().fitContent();
+      } catch (e) {
+        title.textContent = `${sym} — Chart Error`;
+        container.innerHTML = `<div class="loading" style="color:#f87171;">Failed to load chart.</div>`;
+      }
+    }
+
+    function closeChartModal() {
+      document.getElementById('chart-modal').classList.remove('open');
+      if (tvChart) {
+        tvChart.remove();
+        tvChart = null;
       }
     }
 
@@ -426,6 +562,7 @@
         const mbLine = (s.mb_tags && s.mb_tags.length)
           ? `<div class="mb-line">🏆 Fundamentals: ${s.mb_tags.join(' · ')}</div>`
           : '';
+        const smartNote = buildSmartBuyNote(s.ltp, s.entry, s.ema20, s.sl, cur);
         box.innerHTML = `
           <div class="card ${s.is_multibagger ? 'card-mb' : ''}" style="border-color:${s.is_multibagger ? '#a855f7' : '#38bdf8'};">
             <div class="card-top">
@@ -437,16 +574,17 @@
               <div class="badges-wrap">
                 ${mbBadge}
                 <span class="badge ${badgeCls}">${s.trend}</span>
+                <button class="btn-chart" onclick="openChartModal('${s.ticker}', '${s.interval || '1d'}', '${s.market || mkt}', ${s.entry}, ${s.sl}, ${s.t1}, '${cur}')">📈 Chart</button>
               </div>
             </div>
             ${mbLine}
-            <div class="buy-note">⏰ ${s.ltp >= s.entry ? 'Triggered above ' + cur + s.entry + ' — buy near close if volume holds.' : 'Wait to buy above ' + cur + s.entry + ' (best: last 30 min) • SL ' + cur + s.sl + '.'}</div>
+            <div class="buy-note">⏰ ${smartNote}</div>
             <div class="grid">
               <div class="box"><div class="label">ENTRY</div><div class="val">${cur}${s.entry}</div></div>
               <div class="box"><div class="label">STOP LOSS</div><div class="val" style="color:#f87171;">${cur}${s.sl}</div></div>
               <div class="box"><div class="label">TARGET 1 • ${s.t1_source}</div><div class="val" style="color:#4ade80;">${cur}${s.t1}</div></div>
               <div class="box"><div class="label">RS vs ${s.bench_label}</div><div class="val" style="color:${s.rs_diff >= 0 ? '#4ade80' : '#f87171'};">${s.rs_diff >= 0 ? '+' : ''}${s.rs_diff}%</div></div>
-              <div class="box box-wide"><div class="label">TRAIL 20 EMA (AFTER T1)</div><div class="val" style="color:#38bdf8;font-size:13px;">${cur}${s.ema20}</div></div>
+              <div class="box box-wide"><div class="label">EMA 20 / 50</div><div class="val" style="color:#38bdf8;font-size:13px;">${cur}${s.ema20 ?? '-'} / ${cur}${s.ema50 ?? '-'}</div></div>
             </div>
             <div class="meta">
               <span>RVOL: ${s.rvol}x | RSI: ${s.rsi} | ADX: ${s.adx} | 6M: ${s.roc_6m >= 0 ? '+' : ''}${s.roc_6m}%</span>
@@ -504,27 +642,69 @@
         }
         activeTickers.forEach(sym => {
           if (q[sym]) {
-            document.querySelectorAll(`.ltp-${sym}`).forEach(el => applyPriceUpdate(el, sym, q[sym].ltp));
+            const liveLtp = q[sym].ltp;
+            document.querySelectorAll(`.ltp-${sym}`).forEach(el => applyPriceUpdate(el, sym, liveLtp));
             document.querySelectorAll(`.chg-${sym}`).forEach(el => applyChange(el, q[sym].chg, q[sym].pct));
+            document.querySelectorAll(`.note-${sym}`).forEach(el => {
+              const key = el.getAttribute('data-card-key');
+              const meta = cardLookup[key];
+              if (meta) {
+                el.textContent = `⏰ ${buildSmartBuyNote(liveLtp, meta.entry, meta.ema20, meta.sl, '₹')}`;
+              }
+            });
           }
         });
-        /* Keep #nifty-badge synced strictly to the 1d strategy regime from loadScan()
-        if (data.nifty_trend) {
-          const bEl = document.getElementById('nifty-badge');
-          if (bEl) {
-            bEl.textContent = data.nifty_trend;
-            bEl.className = 'badge ' + (data.nifty_trend === 'BULLISH' ? 'long' : data.nifty_trend === 'BEARISH' ? 'short' : 'neutral');
-          }
-        }
-        */
       } catch (e) {} finally { quoteInFlight = false; }
+    }
+
+    function renderScanCard(s, tfLabel) {
+      const tf = s.timeframe || '1d';
+      const cardKey = `${s.ticker}_${tf}`;
+      cardLookup[cardKey] = { entry: s.entry, ema20: s.ema20, sl: s.sl };
+
+      const mbBadge = s.is_multibagger ? '<span class="badge mb-badge">🏆 MULTIBAGGER</span>' : '';
+      const posBadge = s.in_position
+        ? `<span class="badge neutral">📌 IN ${s.position_status || 'POSITION'}${s.position_tf ? ' (' + s.position_tf + ')' : ''}</span>`
+        : '';
+      const mbLine = (s.mb_tags && s.mb_tags.length)
+        ? `<div class="mb-line">🏆 Fundamentals: ${s.mb_tags.join(' · ')}</div>`
+        : '';
+      const smartNote = buildSmartBuyNote(s.ltp, s.entry, s.ema20, s.sl, '₹');
+
+      return `
+      <div class="card card-${tf} ${s.is_multibagger ? 'card-mb' : ''} ${s.in_position ? 'card-open' : ''}">
+        <div class="card-top">
+          <div class="ticker-wrap">
+            <span class="ticker">${s.ticker}</span>
+            <span class="ltp ltp-${s.ticker}">₹${s.ltp}</span>
+            <span class="chg chg-${s.ticker}"></span>
+          </div>
+          <div class="badges-wrap">
+            <span class="badge tf-${tf}">${tfLabel[tf] || tf.toUpperCase()}</span>
+            ${mbBadge}
+            ${posBadge}
+            <span class="badge long">${s.score}/100</span>
+            <button class="btn-chart" onclick="openChartModal('${s.ticker}', '${tf}', 'IN', ${s.entry}, ${s.sl}, ${s.t1}, '₹')">📈 Chart</button>
+          </div>
+        </div>
+        ${mbLine}
+        <div class="buy-note note-${s.ticker}" data-card-key="${cardKey}">⏰ ${smartNote}</div>
+        <div class="grid">
+          <div class="box"><div class="label">ENTRY</div><div class="val">₹${s.entry}</div></div>
+          <div class="box"><div class="label">STOP LOSS</div><div class="val" style="color:#f87171;">₹${s.sl}</div></div>
+          <div class="box"><div class="label">TARGET 1 • ${s.t1_source || '1:2 R:R'}</div><div class="val" style="color:#4ade80;">₹${s.t1}</div></div>
+          <div class="box"><div class="label">RS vs NIFTY</div><div class="val" style="color:${s.rs_diff >= 0 ? '#4ade80' : '#f87171'};">${s.rs_diff >= 0 ? '+' : ''}${s.rs_diff}%</div></div>
+          <div class="box box-wide"><div class="label">EMA 20 / 50</div><div class="val" style="color:#38bdf8;font-size:13px;">₹${s.ema20 ?? '-'} / ₹${s.ema50 ?? '-'}</div></div>
+        </div>
+        <div class="meta"><span>RVOL: ${s.rvol}x | RSI: ${s.rsi} | ADX: ${s.adx || 0} | 6M: ${(s.roc_6m || 0) >= 0 ? '+' : ''}${s.roc_6m || 0}%</span><span>${s.alignment}</span></div>
+      </div>`;
     }
 
     async function loadScan(force = false) {
       if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
       const list = document.getElementById('list');
       try {
-        const res = await fetch(`/api/scan-all?min_score=90&force=${force}`);
+        const res = await fetch(`/api/scan-all?min_score=90`);
         if (handleAuthFail(res)) return;
         const data = await res.json();
         const r = data.regime;
@@ -559,46 +739,27 @@
           return;
         }
 
+        cardLookup = {};
         activeTickers = [...new Set(data.results.map(s => s.ticker))];
         data.results.forEach(s => { lastPrices[s.ticker] = s.ltp; });
         const tfLabel = { '1d': 'DAILY', '1wk': 'WEEKLY', '1mo': 'MONTHLY' };
 
-        list.innerHTML = data.results.map(s => {
-          const tf = s.timeframe || '1d';
-          const mbBadge = s.is_multibagger ? '<span class="badge mb-badge">🏆 MULTIBAGGER</span>' : '';
-          const posBadge = s.in_position
-            ? `<span class="badge neutral">📌 IN ${s.position_status || 'POSITION'}</span>`
-            : '';
-          const mbLine = (s.mb_tags && s.mb_tags.length)
-            ? `<div class="mb-line">🏆 Fundamentals: ${s.mb_tags.join(' · ')}</div>`
-            : '';
-          return `
-          <div class="card card-${tf} ${s.is_multibagger ? 'card-mb' : ''}">
-            <div class="card-top">
-              <div class="ticker-wrap">
-                <span class="ticker">${s.ticker}</span>
-                <span class="ltp ltp-${s.ticker}">₹${s.ltp}</span>
-                <span class="chg chg-${s.ticker}"></span>
-              </div>
-              <div class="badges-wrap">
-                <span class="badge tf-${tf}">${tfLabel[tf] || tf.toUpperCase()}</span>
-                ${mbBadge}
-                ${posBadge}
-                <span class="badge long">${s.score}/100</span>
-              </div>
-            </div>
-            ${mbLine}
-            <div class="buy-note">⏰ ${s.buy_note || ('Wait to buy above ₹' + s.entry)}</div>
-            <div class="grid">
-              <div class="box"><div class="label">ENTRY</div><div class="val">₹${s.entry}</div></div>
-              <div class="box"><div class="label">STOP LOSS</div><div class="val" style="color:#f87171;">₹${s.sl}</div></div>
-              <div class="box"><div class="label">TARGET 1 • ${s.t1_source || '1:2 R:R'}</div><div class="val" style="color:#4ade80;">₹${s.t1}</div></div>
-              <div class="box"><div class="label">RS vs NIFTY</div><div class="val" style="color:${s.rs_diff >= 0 ? '#4ade80' : '#f87171'};">${s.rs_diff >= 0 ? '+' : ''}${s.rs_diff}%</div></div>
-              <div class="box box-wide"><div class="label">TRAIL 20 EMA (AFTER T1)</div><div class="val" style="color:#38bdf8;font-size:13px;">₹${s.ema20}</div></div>
-            </div>
-            <div class="meta"><span>RVOL: ${s.rvol}x | RSI: ${s.rsi} | ADX: ${s.adx || 0} | 6M: ${(s.roc_6m || 0) >= 0 ? '+' : ''}${s.roc_6m || 0}%</span><span>${s.alignment}</span></div>
-          </div>`;
-        }).join('');
+        const freshPicks = data.results.filter(s => !s.in_position);
+        const openPicks = data.results.filter(s => s.in_position);
+
+        let html = '';
+        if (freshPicks.length) {
+          html += freshPicks.map(s => renderScanCard(s, tfLabel)).join('');
+        } else {
+          html += '<div class="loading" style="padding:18px 10px;">No fresh entries right now — all current picks are already in open positions below.</div>';
+        }
+
+        if (openPicks.length) {
+          html += `<div class="section-divider">📌 Already In Position (${openPicks.length})</div>`;
+          html += openPicks.map(s => renderScanCard(s, tfLabel)).join('');
+        }
+
+        list.innerHTML = html;
         refreshLivePrices();
       } catch (e) {
         list.innerHTML = '<div class="loading" style="color:#f87171;">Error loading auto-scan. Tap Rescan All to retry.</div>';
