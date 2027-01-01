@@ -367,7 +367,7 @@
           closedBody.innerHTML = '<tr><td colspan="8" class="empty-row">No closed trades yet.</td></tr>';
         } else {
           closedBody.innerHTML = data.closed_trades.map(t => {
-            const bCls = t.status === 'T1_HIT' ? 'long' : (t.status === 'SL_HIT' ? 'short' : 'neutral');
+            const bCls = (t.status === 'T1_HIT' || t.status === 'TRAIL_EXIT') ? 'long' : (t.status === 'SL_HIT' || t.status === 'CAT_STOP' || t.status === 'EMA50_EXIT') ? 'short' : 'neutral';
             const mhStr = formatMaxHigh(t);
             const pnl = t.pnl_pct ?? 0;
             const pnlCol = pnl >= 0 ? '#4ade80' : '#f87171';
