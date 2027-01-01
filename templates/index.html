@@ -73,7 +73,7 @@
   <div class="header">
     <h1>⚡ Arovik AR Terminal</h1>
     <div class="controls">
-      <button onclick="loadScan(true)">Rescan All</button>
+      <button id="btn-rescan" onclick="triggerManualRescan()" style="display:none;">Rescan All</button>
       <button id="btn-backtest" onclick="triggerBacktest()" style="display:none;background:#7c3aed;">Run Backtest</button>
       <button onclick="logout()" style="background:#334155;">Logout</button>
     </div>
@@ -97,7 +97,7 @@
     <span id="scan-msg">Initializing...</span>
     <span id="live-clock" class="clock">--:--:-- IST</span>
   </div>
-  <div id="list" class="loading">Starting automatic scan: Daily → Weekly → Monthly...</div>
+  <div id="list" class="loading">Loading latest scan: Daily → Weekly → Monthly...</div>
 
   <!-- Performance Log Panel -->
   <section id="performance-log-panel" class="perf-panel">
@@ -238,12 +238,28 @@
         if (!res.ok) return;
         const me = await res.json();
         if (me.is_admin) {
+          document.getElementById('btn-rescan').style.display = 'inline-block';
           document.getElementById('btn-backtest').style.display = 'inline-block';
           document.getElementById('backtest-report-panel').style.display = 'block';
           loadBacktestReport();
           pollBacktestStatus();
         }
       } catch (e) {}
+    }
+
+    async function triggerManualRescan() {
+      try {
+        const res = await fetch('/api/scan/force', { method: 'POST' });
+        if (handleAuthFail(res)) return;
+        const data = await res.json();
+        if (res.status === 409 || !data.started) {
+          alert(data.message || 'Scanning is already in progress. Please try again after some time.');
+          return;
+        }
+        loadScan(false);
+      } catch (e) {
+        alert('Could not start manual rescan. Please try again.');
+      }
     }
 
     async function triggerBacktest() {
@@ -550,6 +566,9 @@
         list.innerHTML = data.results.map(s => {
           const tf = s.timeframe || '1d';
           const mbBadge = s.is_multibagger ? '<span class="badge mb-badge">🏆 MULTIBAGGER</span>' : '';
+          const posBadge = s.in_position
+            ? `<span class="badge neutral">📌 IN ${s.position_status || 'POSITION'}</span>`
+            : '';
           const mbLine = (s.mb_tags && s.mb_tags.length)
             ? `<div class="mb-line">🏆 Fundamentals: ${s.mb_tags.join(' · ')}</div>`
             : '';
@@ -564,6 +583,7 @@
               <div class="badges-wrap">
                 <span class="badge tf-${tf}">${tfLabel[tf] || tf.toUpperCase()}</span>
                 ${mbBadge}
+                ${posBadge}
                 <span class="badge long">${s.score}/100</span>
               </div>
             </div>
@@ -589,7 +609,7 @@
     startLiveClock();
     setInterval(refreshLivePrices, 60000);
     setInterval(loadJournal, 15 * 60 * 1000);
-    // loadScan(false);
+    loadScan(false);
     loadJournal();
   </script>
 </body>

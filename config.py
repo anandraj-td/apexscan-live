@@ -18,11 +18,29 @@ SCAN_CACHE_TTL = 900           # 15 minutes
 LIQUID_CACHE_TTL = 86400       # 24 hours
 FUNDAMENTAL_CACHE_TTL = 86400  # 24 hours
 
+# --- Auto-Scan Schedule (IST, Mon–Fri only) ---
+AUTO_SCAN_SLOTS_IST = [
+    (7, 0),    # 07:00 AM - Pre-market baseline refresh
+    (10, 0),   # 10:00 AM - Post-open settle
+    (12, 0),   # 12:00 PM - Midday momentum
+    (14, 0),   # 02:00 PM - Afternoon confirmation
+    (15, 10),  # 03:10 PM - Final live entry scan (before 03:30 PM close)
+    (18, 0),   # 06:00 PM - Post-close confirmed daily candle
+]
+
+# Add NSE holidays in YYYY-MM-DD format
+NSE_HOLIDAYS = {
+    "2027-01-26",  # Republic Day
+}
+
 # --- Performance / Threading (Tuned for Render 512MB RAM) ---
+PREFILTER_PERIOD = "6mo"
 PREFILTER_CHUNK_SIZE = 50
 PREFILTER_WORKERS = 1
 PREFILTER_MIN_PRICE = 100.0
 PREFILTER_MIN_TURNOVER_CR = 1.0
+PREFILTER_HTF_MIN_PRICE = 50.0
+PREFILTER_HTF_MIN_TURNOVER_CR = 0.5
 
 SCAN_CHUNK_SIZE = 40
 SCAN_WORKERS = 1

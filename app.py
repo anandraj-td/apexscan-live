@@ -1,12 +1,16 @@
+import json
 import os
 import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, Optional, Set
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Set
 
+import psycopg2
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from psycopg2.extras import RealDictCursor
 from pydantic import BaseModel
 
 import backtest
@@ -14,12 +18,138 @@ import config
 import journal
 import scanner
 
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+
 journal.init_db()
 backtest.init_backtest_db()
 
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
 BACKTEST_STATE: Dict[str, Any] = {"running": False, "progress": "Idle", "last_error": ""}
 BT_LOCK = threading.Lock()
+
+
+# --- PostgreSQL Scan History & Latest Snapshot (`scan_runs`) ---
+def _get_scan_conn():
+    if not DATABASE_URL:
+        return None
+    return psycopg2.connect(DATABASE_URL)
+
+
+def init_scan_db() -> bool:
+    conn = _get_scan_conn()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS scan_runs (
+                    id SERIAL PRIMARY KEY,
+                    timeframe VARCHAR(8) NOT NULL,
+                    scanned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    trigger_type VARCHAR(16) DEFAULT 'auto',
+                    universe_count INT NOT NULL DEFAULT 0,
+                    scanned_count INT NOT NULL DEFAULT 0,
+                    regime_json JSONB DEFAULT '{}'::jsonb,
+                    funnel_json JSONB DEFAULT '{}'::jsonb,
+                    results_json JSONB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_scan_runs_tf_time
+                ON scan_runs (timeframe, scanned_at DESC);
+                """
+            )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        return False
+    finally:
+        conn.close()
+
+
+def save_scan_run(
+    timeframe: str,
+    trigger_type: str,
+    universe_count: int,
+    scanned_count: int,
+    regime: Dict[str, Any],
+    funnel: Dict[str, Any],
+    results: List[Dict[str, Any]],
+) -> None:
+    conn = _get_scan_conn()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO scan_runs
+                    (timeframe, trigger_type, universe_count, scanned_count, regime_json, funnel_json, results_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s);
+                """,
+                (
+                    timeframe,
+                    trigger_type,
+                    int(universe_count),
+                    int(scanned_count),
+                    json.dumps(regime or {}),
+                    json.dumps(funnel or {}),
+                    json.dumps(results or []),
+                ),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+def load_latest_scan_cache_from_db() -> None:
+    """Hydrates in-memory SCAN_CACHE from the newest row per timeframe in Postgres."""
+    conn = _get_scan_conn()
+    if conn is None:
+        return
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            for tf in ("1d", "1wk", "1mo"):
+                cur.execute(
+                    """
+                    SELECT * FROM scan_runs
+                    WHERE timeframe = %s
+                    ORDER BY scanned_at DESC
+                    LIMIT 1;
+                    """,
+                    (tf,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    continue
+                scanned_at = row["scanned_at"]
+                ts_str = (
+                    scanned_at.astimezone(config.IST).strftime("%Y-%m-%d %H:%M:%S IST")
+                    if scanned_at
+                    else scanner.now_ist_str()
+                )
+                results = row["results_json"] if isinstance(row["results_json"], list) else []
+                regime = row["regime_json"] if isinstance(row["regime_json"], dict) else {}
+                funnel = row["funnel_json"] if isinstance(row["funnel_json"], dict) else {}
+                SCAN_CACHE[tf] = {
+                    "timestamp": scanned_at.timestamp() if scanned_at else time.time(),
+                    "data": {
+                        "timestamp": ts_str,
+                        "interval": tf,
+                        "cached": True,
+                        "regime": regime,
+                        "funnel": funnel,
+                        "total_scanned": int(row.get("scanned_count") or 0),
+                        "matches": len(results),
+                        "results": results,
+                    },
+                }
+    except Exception:
+        pass
+    finally:
+        conn.close()
 
 
 def require_admin(request: Request) -> str:
@@ -32,7 +162,7 @@ def require_admin(request: Request) -> str:
 # Disable auto-generated /docs, /redoc, /openapi.json so routes aren't exposed publicly
 app = FastAPI(
     title="Arovik AR Terminal",
-    version="4.4.0",
+    version="4.5.0",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -42,11 +172,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ALLOWED_USERS_FILE = os.path.join(BASE_DIR, "allowed_users.txt")
 COOKIE_NAME = "ar_session"
 
-# Single active session per email: { "xyd@gmail.com": "secure_random_token" }
 ACTIVE_SESSIONS: Dict[str, str] = {}
 SESSION_LOCK = threading.Lock()
 
-# In-memory LTP cache for open journal positions (never saved to DB)
 JOURNAL_LTP_CACHE: Dict[str, Any] = {"timestamp": 0.0, "prices": {}}
 JOURNAL_LTP_TTL = 900  # 15 minutes
 
@@ -58,6 +186,10 @@ SCAN_STATUS: Dict[str, Dict[str, Any]] = {
 }
 ALL_SCAN_STATE: Dict[str, Any] = {"running": False, "progress": "Idle"}
 SCAN_LOCK = threading.Lock()
+LAST_AUTO_SLOT_RUN: Set[str] = set()
+
+init_scan_db()
+load_latest_scan_cache_from_db()
 
 
 class LoginRequest(BaseModel):
@@ -99,7 +231,12 @@ def require_auth(request: Request) -> str:
     return email
 
 
-def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, strict_regime: bool = True):
+def run_full_scan_job(
+    interval: str,
+    min_score: int = config.DEFAULT_MIN_SCORE,
+    strict_regime: bool = True,
+    trigger_type: str = "auto",
+):
     period = config.PERIOD_MAP.get(interval, "2y")
     regime = scanner.get_nifty_regime_and_rs(interval=interval, period=period)
 
@@ -123,7 +260,7 @@ def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, 
                     scanner.scan_batch,
                     c, interval, period, min_score,
                     regime["trend"], regime["bench_ret"], strict_regime,
-                    regime.get("nifty_ext",0.0),
+                    regime.get("nifty_ext", 0.0),
                 )
                 for c in chunks
             ]
@@ -155,7 +292,18 @@ def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, 
                     SCAN_STATUS[interval]["progress"] = msg
                     ALL_SCAN_STATE["progress"] = f"[{interval.upper()}] {msg}"
 
-        # --- Performance Log: record new In-Buy-Zone triggers & close open hits ---
+        # Persist completed run to Postgres scan_runs history
+        save_scan_run(
+            timeframe=interval,
+            trigger_type=trigger_type,
+            universe_count=len(universe),
+            scanned_count=done_count,
+            regime=regime,
+            funnel=dict(funnel),
+            results=list(results),
+        )
+        print(f"[SCAN SUMMARY] tf={interval} | trigger={trigger_type} | universe={len(universe)} | scanned={done_count} | funnel={funnel} | hits={len(results)}")
+
         if results:
             journal.log_triggered_setups(results)
 
@@ -184,40 +332,78 @@ def run_full_scan_job(interval: str, min_score: int = config.DEFAULT_MIN_SCORE, 
             SCAN_STATUS[interval]["progress"] = "Complete"
 
 
-def run_all_timeframes_job(min_score: int = config.DEFAULT_MIN_SCORE, strict_regime: bool = True):
-    ALL_SCAN_STATE["running"] = True
+def run_all_timeframes_job(
+    min_score: int = config.DEFAULT_MIN_SCORE,
+    strict_regime: bool = True,
+    trigger_type: str = "auto",
+):
+    with SCAN_LOCK:
+        ALL_SCAN_STATE["running"] = True
     try:
         for tf in ("1d", "1wk", "1mo"):
             with SCAN_LOCK:
                 SCAN_STATUS[tf]["running"] = True
                 SCAN_STATUS[tf]["progress"] = f"Queued ({tf})..."
                 ALL_SCAN_STATE["progress"] = f"Scanning {tf.upper()}..."
-            run_full_scan_job(tf, min_score=min_score, strict_regime=strict_regime)
+            run_full_scan_job(tf, min_score=min_score, strict_regime=strict_regime, trigger_type=trigger_type)
     finally:
-        ALL_SCAN_STATE["running"] = False
-        ALL_SCAN_STATE["progress"] = "All timeframes complete"
+        with SCAN_LOCK:
+            ALL_SCAN_STATE["running"] = False
+            ALL_SCAN_STATE["progress"] = "All timeframes complete"
 
 
-def trigger_all_scans(force: bool = False, min_score: int = config.DEFAULT_MIN_SCORE):
+def trigger_all_scans(
+    force: bool = False,
+    min_score: int = config.DEFAULT_MIN_SCORE,
+    trigger_type: str = "auto",
+) -> bool:
+    """Returns True if a new scan was started, False if already running or fresh."""
     with SCAN_LOCK:
         if ALL_SCAN_STATE["running"]:
-            return
+            return False
         all_fresh = all(
             tf in SCAN_CACHE and (time.time() - SCAN_CACHE[tf]["timestamp"] < config.SCAN_CACHE_TTL)
             for tf in ("1d", "1wk", "1mo")
         )
         if all_fresh and not force:
-            return
+            return False
         ALL_SCAN_STATE["running"] = True
         ALL_SCAN_STATE["progress"] = "Starting 1d → 1wk → 1mo..."
 
-    threading.Thread(target=run_all_timeframes_job, args=(min_score, True), daemon=True).start()
+    threading.Thread(
+        target=run_all_timeframes_job,
+        args=(min_score, True, trigger_type),
+        daemon=True,
+    ).start()
+    return True
+
+
+def _auto_scan_scheduler():
+    """Runs scheduled scans Mon–Fri in IST, skipping weekends and config.NSE_HOLIDAYS."""
+    slots = getattr(config, "AUTO_SCAN_SLOTS_IST", [(7, 0), (10, 0), (12, 0), (14, 0), (15, 10), (18, 0)])
+    holidays = getattr(config, "NSE_HOLIDAYS", set())
+
+    while True:
+        try:
+            now_ist = datetime.now(config.IST)
+            date_str = now_ist.strftime("%Y-%m-%d")
+
+            # Skip Saturday (5), Sunday (6), and NSE holidays
+            if now_ist.weekday() < 5 and date_str not in holidays:
+                for hh, mm in slots:
+                    slot_key = f"{date_str} {hh:02d}:{mm:02d}"
+                    if now_ist.hour == hh and now_ist.minute == mm and slot_key not in LAST_AUTO_SLOT_RUN:
+                        LAST_AUTO_SLOT_RUN.add(slot_key)
+                        started = trigger_all_scans(force=True, trigger_type="auto")
+                        print(f"[AUTO-SCAN] Slot {slot_key} IST -> started={started}")
+        except Exception as e:
+            print(f"[AUTO-SCAN ERROR] {e}")
+        time.sleep(30)
 
 
 @app.on_event("startup")
 def on_startup():
-    pass
-    #trigger_all_scans(force=True)
+    threading.Thread(target=_auto_scan_scheduler, daemon=True).start()
 
 
 # --- Auth Endpoints ---
@@ -230,7 +416,6 @@ def login_endpoint(body: LoginRequest, response: Response):
 
     token = secrets.token_urlsafe(32)
     with SESSION_LOCK:
-        # Overwriting kicks out any previous session using the same email
         ACTIVE_SESSIONS[email] = token
 
     response.set_cookie(
@@ -287,7 +472,6 @@ def journal_endpoint(_user: str = Depends(require_auth)):
         now = time.time()
         prices = JOURNAL_LTP_CACHE["prices"]
 
-        # Refresh if cache is older than 15 minutes or a new open ticker is missing
         if (now - JOURNAL_LTP_CACHE["timestamp"] >= JOURNAL_LTP_TTL) or any(sym not in prices for sym in tickers):
             try:
                 q_data = scanner.fetch_live_quotes(tickers)
@@ -317,14 +501,42 @@ def journal_endpoint(_user: str = Depends(require_auth)):
     return data
 
 
+@app.post("/api/scan/force")
+def force_scan_endpoint(
+    min_score: int = Query(config.DEFAULT_MIN_SCORE),
+    _admin: str = Depends(require_admin),
+):
+    started = trigger_all_scans(force=True, min_score=min_score, trigger_type="manual")
+    if not started:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "started": False,
+                "message": "Scanning is already in progress. Please try again after some time.",
+            },
+        )
+    return {"started": True, "message": "Manual rescan started (1d → 1wk → 1mo)."}
+
+
 @app.get("/api/scan-all")
 def scan_all_endpoint(
     min_score: int = Query(config.DEFAULT_MIN_SCORE),
-    force: bool = Query(False),
     _user: str = Depends(require_auth),
 ):
-    if force or not all(tf in SCAN_CACHE for tf in ("1d", "1wk", "1mo")):
-        trigger_all_scans(force=force, min_score=min_score)
+    # Hydrate from Postgres if memory cache is empty (e.g., after a Render restart)
+    if not SCAN_CACHE:
+        load_latest_scan_cache_from_db()
+
+    # Cross-check open positions from signal_journal
+    open_map: Dict[tuple, Dict[str, Any]] = {}
+    try:
+        open_trades = journal.get_journal_summary().get("open_trades") or []
+        for t in open_trades:
+            tk = str(t.get("ticker", "")).strip().upper()
+            tf_key = str(t.get("timeframe", "1d"))
+            open_map[(tk, tf_key)] = t
+    except Exception:
+        pass
 
     combined = []
     regime = {"trend": "SCANNING", "nifty_ltp": None, "bias": "WAIT"}
@@ -343,6 +555,14 @@ def scan_all_endpoint(
                 if s.get("score", 0) >= min_score:
                     item = dict(s)
                     item["timeframe"] = tf
+                    tk = str(item.get("ticker", "")).strip().upper()
+                    pos = open_map.get((tk, tf))
+                    if pos:
+                        item["in_position"] = True
+                        item["position_status"] = "TRAIL" if pos.get("t1_reached") else "OPEN"
+                        item["position_entry"] = pos.get("entry")
+                    else:
+                        item["in_position"] = False
                     combined.append(item)
 
     return {
